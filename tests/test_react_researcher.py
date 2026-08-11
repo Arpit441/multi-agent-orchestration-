@@ -33,6 +33,17 @@ class _FakeClient:
         self.calls += 1
         return GenerateResult(text=text, tokens_used=20)
 
+    async def generate_stream(self, **kwargs):  # noqa: ANN003
+        from agent_orchestrator.llm import GenerateResult
+
+        piece = self._stream_texts.pop(0) if getattr(self, "_stream_texts", None) else None
+        if piece is None:
+            piece = json.dumps(self.payloads[min(self.calls, len(self.payloads) - 1)])
+            self.calls += 1
+        step = max(4, len(piece) // 6)
+        for i in range(0, len(piece), step):
+            yield piece[i : i + step]
+
 
 @pytest.mark.asyncio
 async def test_llm_agent_without_tools_single_call(monkeypatch):
@@ -54,6 +65,97 @@ async def test_llm_agent_without_tools_single_call(monkeypatch):
     assert client.calls == 1
     assert state.get("score") == 9
     assert state.get("critic_output")["approved"] is True
+
+
+@pytest.mark.asyncio
+async def test_writer_streaming_uses_markdown_not_json(monkeypatch):
+    md = (
+        "<<<THINKING>>>\nOutline sections.\n<<<END_THINKING>>>\n\n"
+        "# Report\n\nBody paragraph."
+    )
+    client = _FakeClient([])
+    client._stream_texts = [md]
+    monkeypatch.setattr(
+        "agent_orchestrator.nodes.llm_agent_node.get_gemini_client",
+        lambda: client,
+    )
+    node = LLMAgentNode(
+        "writer",
+        {
+            "system_prompt": "write markdown",
+            "user_template": "Topic: {topic}",
+            "output_key": "report",
+            "emit_thinking": True,
+        },
+    )
+    state = await node.run(State(data={"topic": "test", "run_id": "r1"}))
+    assert state.get("report") == "# Report\n\nBody paragraph."
+    assert "Outline" in (state.get("agent_thoughts") or {}).get("writer", "")
+
+
+@pytest.mark.asyncio
+async def test_critic_streaming_parses_json(monkeypatch):
+    payload = {"approved": True, "score": 8, "feedback": "solid"}
+    text = (
+        "<<<THINKING>>>\nChecking structure.\n<<<END_THINKING>>>\n\n"
+        + json.dumps(payload)
+    )
+    client = _FakeClient([])
+    client._stream_texts = [text]
+    monkeypatch.setattr(
+        "agent_orchestrator.nodes.llm_agent_node.get_gemini_client",
+        lambda: client,
+    )
+    node = LLMAgentNode(
+        "critic",
+        {
+            "system_prompt": "score it",
+            "user_template": "Report: {report}",
+            "json_mode": True,
+            "output_key": "critic_output",
+            "emit_thinking": True,
+        },
+    )
+    state = await node.run(State(data={"report": "hello", "run_id": "r1"}))
+    assert state.get("score") == 8
+    assert state.get("critic_output")["approved"] is True
+
+
+@pytest.mark.asyncio
+async def test_planner_stream_think_then_json(monkeypatch):
+    plan_payload = {
+        "recommendation": "agentic_path",
+        "plan": [{"type": "research"}, {"type": "write"}],
+        "reasoning": "Need web research then a draft.",
+        "estimated_tokens": 12000,
+    }
+    text = (
+        "<<<THINKING>>>\nTopic needs external sources.\n<<<END_THINKING>>>\n\n"
+        + json.dumps(plan_payload)
+    )
+    client = _FakeClient([])
+    client._stream_texts = [text]
+    monkeypatch.setattr(
+        "agent_orchestrator.nodes.llm_agent_node.get_gemini_client",
+        lambda: client,
+    )
+    node = LLMAgentNode(
+        "planner",
+        {
+            "system_prompt": "plan",
+            "user_template": "Topic: {topic}",
+            "output_key": "planner_output",
+            "json_mode": True,
+            "stream_think_then_json": True,
+            "flatten_keys": ["plan", "estimated_tokens", "recommendation", "reasoning"],
+            "emit_thinking": True,
+        },
+    )
+    state = await node.run(State(data={"topic": "edge AI", "run_id": "r1"}))
+    assert state.get("recommendation") == "agentic_path"
+    assert state.get("estimated_tokens") == 12000
+    plan = state.get("plan") or (state.get("planner_output") or {}).get("plan")
+    assert isinstance(plan, list) and len(plan) >= 1
 
 
 @pytest.mark.asyncio

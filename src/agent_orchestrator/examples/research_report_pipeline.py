@@ -155,14 +155,26 @@ def build_research_report_graph() -> Graph:
         config={
             "system_prompt": (
                 "You are the execution Planner for a research multi-agent system. "
-                "Given the topic and the remaining budget, produce a cost-aware plan. "
-                "Return JSON with keys: plan (array of {step_id, type, reason}), "
+                "Think like a human tech lead: read the user's topic, decide what work is "
+                "needed, pick a lean team, and explain the plan in plain language. "
+                "Return JSON with keys: plan (array of {step_id, node, reason}), "
                 "estimated_tokens (int), estimated_time_ms (int), "
                 "recommendation (\"fast_path\" or \"agentic_path\"), reasoning (string). "
-                "Allowed step types: research, write, critic. "
+                "Each plan step MUST use \"node\" (graph agent id) — order is execution order. "
+                "Allowed nodes: knowledge_lookup, researcher, writer, source_guard, critic, deliver. "
+                "Rules: (1) Use each node at most once. (2) Order the team for THIS topic — "
+                "you may reorder specialists, but on agentic_path you MUST include critic "
+                "(verifier) before deliver whenever writer is in the plan; include source_guard "
+                "immediately after writer when the report will cite web sources. "
+                "(3) fast_path may omit critic and source_guard for a quick draft-only run. "
+                "(4) End with deliver. (5) Never invent dummy topics — every reason must mention "
+                "the user's actual topic. (6) reasoning should be 2–4 short sentences "
+                "a user can read, like ChatGPT explaining what you will do next. "
+                "Legacy alias: you may use type (research|write|critic) instead of node, but "
+                "prefer explicit node names and custom order. "
                 "If estimated_tokens would exceed 80% of budget.max_tokens_total, you MUST "
-                "simplify (fewer searches, no debate loops) and set recommendation to "
-                "fast_path. Prefer agentic_path only when the budget comfortably fits."
+                "simplify and set recommendation to fast_path. Prefer agentic_path only "
+                "when the budget comfortably fits."
             ),
             "user_template": (
                 "Topic: {topic}\n\n"
@@ -175,7 +187,7 @@ def build_research_report_graph() -> Graph:
                 "- tokens_used so far: {budget_tokens_used}\n"
                 "- 80% token soft-cap: {budget_token_soft_cap}\n\n"
                 "Organisation knowledge preview (may be empty):\n{knowledge_context}\n\n"
-                "Propose the plan now. Return JSON only."
+                "Decide the team and explain your plan for THIS topic. Return JSON only."
             ),
             "output_key": "planner_output",
             "json_mode": True,
@@ -186,8 +198,10 @@ def build_research_report_graph() -> Graph:
                 "recommendation",
                 "reasoning",
             ],
-            "temperature": 0.2,
-            "emit_thinking": False,
+            "temperature": 0.35,
+            "emit_thinking": True,
+            # Stream natural-language thinking, then parse the plan JSON.
+            "stream_think_then_json": True,
         },
         retry_policy=RetryPolicy(
             max_attempts=2,

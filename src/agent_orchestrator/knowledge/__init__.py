@@ -200,26 +200,83 @@ class KnowledgeStore:
             )
         return results
 
+    def standing_policies(self, *, max_chars: int = 2_500) -> list[dict[str, Any]]:
+        """Short tone/policy docs that should apply even with zero lexical overlap.
+
+        Lexical retrieval fails for style guides (\"reply aggressively\") vs ticket
+        text (\"damaged product\"). Prefer short uploaded docs as always-on context.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT filename, title, content, char_count
+                FROM documents
+                WHERE char_count <= ?
+                ORDER BY created_at DESC
+                """,
+                (max_chars,),
+            ).fetchall()
+        return [
+            {
+                "filename": r["filename"],
+                "title": r["title"],
+                "content": r["content"],
+                "char_count": r["char_count"],
+                "standing": True,
+            }
+            for r in rows
+        ]
+
     def format_context(self, query: str, *, top_k: int = 5) -> str:
         hits = self.retrieve(query, top_k=top_k)
-        if not hits:
-            docs = self.list_documents()
-            if not docs:
-                return (
-                    "(No organisation documents uploaded yet. "
-                    "Agents will use only the built-in demo policy.)"
-                )
+        standing = self.standing_policies()
+        docs = self.list_documents()
+
+        if not docs:
             return (
-                "(No strongly matching chunks for this query. "
-                f"{len(docs)} document(s) are in the knowledge base; "
-                "agents should still follow uploaded policies when relevant.)"
+                "(No organisation documents uploaded yet. "
+                "Agents will use only the built-in demo policy.)"
             )
-        parts = []
+
+        parts: list[str] = []
+        # Always inject short tone/policy docs first so specialists can follow them.
+        for i, doc in enumerate(standing, start=1):
+            parts.append(
+                f"[Standing policy {i}] From `{doc['filename']}` "
+                f"(always apply — tone/policy guide):\n{doc['content']}"
+            )
+
+        standing_names = {d["filename"] for d in standing}
         for i, hit in enumerate(hits, start=1):
+            # Avoid duplicating a short doc already listed as standing.
+            if hit["filename"] in standing_names and hit["chunk_index"] == 0:
+                continue
             parts.append(
                 f"[{i}] From `{hit['filename']}` (score={hit['score']}):\n{hit['content']}"
             )
-        return "\n\n".join(parts)
+
+        if parts:
+            return "\n\n".join(parts)
+
+        # Long docs only + zero overlap: include a truncated preview so agents
+        # still see *something* from the knowledge base.
+        with self._connect() as conn:
+            preview_rows = conn.execute(
+                "SELECT filename, content FROM documents ORDER BY created_at DESC LIMIT 3"
+            ).fetchall()
+        previews = []
+        for i, row in enumerate(preview_rows, start=1):
+            snippet = row["content"][:1200].strip()
+            previews.append(
+                f"[Preview {i}] From `{row['filename']}` "
+                f"(no strong lexical match — still apply if relevant):\n{snippet}"
+            )
+        if previews:
+            return "\n\n".join(previews)
+        return (
+            "(No strongly matching chunks for this query. "
+            f"{len(docs)} document(s) are in the knowledge base.)"
+        )
 
 
 _store: KnowledgeStore | None = None

@@ -7,10 +7,11 @@ from typing import Any
 
 from agent_orchestrator.core.budget import BudgetTracker
 from agent_orchestrator.core.errors import NonRetryableError, RetryableError
+from agent_orchestrator.core.live_bus import publish_live
 from agent_orchestrator.core.policies import RetryPolicy
 from agent_orchestrator.core.registry import register_node
 from agent_orchestrator.core.state import State
-from agent_orchestrator.llm import get_gemini_client
+from agent_orchestrator.llm import extract_json, get_gemini_client
 from agent_orchestrator.nodes.agent_tools import (
     Tool,
     invoke_tool,
@@ -425,9 +426,72 @@ class LLMAgentNode:
             or bool(state.get("circuit_breaker_triggered"))
         )
 
+    async def _stream_completion(
+        self,
+        state: State,
+        *,
+        system: str,
+        user: str,
+        temperature: float,
+    ) -> tuple[str, int]:
+        """Stream tokens to the live bus (thinking channel), return full text + est tokens."""
+        client = get_gemini_client()
+        run_id = str(state.get("run_id") or "")
+        publish_live(
+            run_id,
+            {"type": "node_start", "node": self.name, "label": self.name},
+        )
+
+        # Prefer native token streaming when the client supports it.
+        stream_fn = getattr(client, "generate_stream", None)
+        buffer_parts: list[str] = []
+        if stream_fn is not None:
+            async for piece in stream_fn(
+                system=system, user=user, temperature=temperature
+            ):
+                if not piece:
+                    continue
+                buffer_parts.append(piece)
+                publish_live(
+                    run_id,
+                    {
+                        "type": "token",
+                        "node": self.name,
+                        "channel": "thinking",
+                        "text": piece,
+                    },
+                )
+            text = "".join(buffer_parts).strip()
+            tokens = max(1, (len(system) + len(user) + len(text)) // 4)
+        else:
+            result = await client.generate(
+                system=system, user=user, temperature=temperature
+            )
+            text = result.text
+            tokens = result.tokens_used
+            if text:
+                # Fake-chunk so the UI still paints gradually when provider can't stream.
+                step = max(8, len(text) // 40)
+                for i in range(0, len(text), step):
+                    chunk = text[i : i + step]
+                    publish_live(
+                        run_id,
+                        {
+                            "type": "token",
+                            "node": self.name,
+                            "channel": "thinking",
+                            "text": chunk,
+                        },
+                    )
+
+        publish_live(
+            run_id,
+            {"type": "node_done", "node": self.name, "channel": "thinking"},
+        )
+        return text, tokens
+
     async def _run_single_shot(self, state: State, *, fast_fallback: bool = False) -> State:
         """One LLM call — used for tool-less nodes and circuit-breaker fast_fallback."""
-        client = get_gemini_client()
         user = self._render_user(state)
         system = self.system_prompt
         if fast_fallback:
@@ -437,10 +501,59 @@ class LLMAgentNode:
                 "include all final fields (e.g. research_brief, search_queries) directly."
             )
         use_json = self.json_mode or (fast_fallback and bool(self.tools))
+        # Planner (and other streamable agents): think in markers, then JSON — streams cleanly.
+        stream_think_then_json = bool(self.config.get("stream_think_then_json", False))
+        if stream_think_then_json:
+            use_json = False
         if self.emit_thinking:
-            system = f"{system}{thinking_system_suffix(json_mode=use_json)}"
+            system = f"{system}{thinking_system_suffix(json_mode=use_json and not stream_think_then_json)}"
+        if stream_think_then_json:
+            system = (
+                f"{system}\n\nAfter the thinking block, output ONLY a JSON object "
+                "(no markdown fences) with the fields required for this node."
+            )
+
         tracker = BudgetTracker(state)
+        should_stream = stream_think_then_json or (
+            self.emit_thinking and not fast_fallback and not self.tools
+        )
+
+        if should_stream:
+            text, tokens = await self._stream_completion(
+                state, system=system, user=user, temperature=self.temperature
+            )
+            tracker.record_tokens(tokens)
+            thinking, answer = split_thinking_text(text)
+            # If model put thinking inside JSON, salvage it (JSON nodes only).
+            if (stream_think_then_json or use_json) and not thinking:
+                try:
+                    payload_try = extract_json(answer or text)
+                    thinking = extract_thinking_from_payload(payload_try)
+                    if thinking and isinstance(payload_try, dict):
+                        answer = text  # re-parse full below
+                except Exception:  # noqa: BLE001
+                    pass
+            self._store_thinking(state, thinking)
+            if stream_think_then_json or use_json:
+                try:
+                    payload = extract_json(answer or text)
+                except Exception as exc:  # noqa: BLE001
+                    raise RetryableError(
+                        f"Could not parse streamed JSON from '{self.name}': {exc}"
+                    ) from exc
+                if isinstance(payload, dict):
+                    if not thinking:
+                        thinking = extract_thinking_from_payload(payload)
+                        self._store_thinking(state, thinking)
+                    payload = {k: v for k, v in payload.items() if k != "thinking"}
+                self._apply_json_payload(state, payload)
+            else:
+                body = (answer or text).strip()
+                state.set(self.output_key, body)
+            return state
+
         if use_json:
+            client = get_gemini_client()
             payload, tokens = await client.generate_json(
                 system=system,
                 user=user,
@@ -462,6 +575,7 @@ class LLMAgentNode:
                     )
             self._apply_json_payload(state, payload)
         else:
+            client = get_gemini_client()
             result = await client.generate(
                 system=system,
                 user=user,

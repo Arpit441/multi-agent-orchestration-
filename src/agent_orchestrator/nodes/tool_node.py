@@ -170,18 +170,25 @@ async def knowledge_lookup_tool(state: State, config: dict[str, Any]) -> dict[st
     from agent_orchestrator.knowledge import get_knowledge_store
 
     parts: list[str] = []
-    for key in ("subject", "message", "topic", "customer_plan"):
+    for key in ("subject", "message", "topic", "customer_plan", "intent", "summary"):
         val = state.get(key)
         if val:
             parts.append(str(val))
+    # Soft hints so tone/policy docs get a better chance at lexical hit too.
+    parts.append("tone policy reply customer support guidelines")
     query = " ".join(parts).strip() or str(config.get("query") or "")
     top_k = int(config.get("top_k", 5))
     store = get_knowledge_store()
     hits = store.retrieve(query, top_k=top_k) if query else []
+    standing = store.standing_policies()
     context = store.format_context(query, top_k=top_k)
     return {
         "knowledge_context": context,
         "knowledge_hits": hits,
+        "knowledge_standing": [
+            {"filename": d["filename"], "title": d["title"], "char_count": d["char_count"]}
+            for d in standing
+        ],
         "knowledge_query": query,
         "knowledge_doc_count": len(store.list_documents()),
     }

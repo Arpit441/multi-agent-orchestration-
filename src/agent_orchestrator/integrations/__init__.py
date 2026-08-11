@@ -1,9 +1,3 @@
-"""External app connectors (simulated + real-ready contracts)."""
+"""External integrations package (reserved for future connectors)."""
 
-from agent_orchestrator.integrations.zendesk_sim import (
-    ZendeskSimulator,
-    get_zendesk_sim,
-    set_zendesk_sim,
-)
-
-__all__ = ["ZendeskSimulator", "get_zendesk_sim", "set_zendesk_sim"]
+__all__: list[str] = []

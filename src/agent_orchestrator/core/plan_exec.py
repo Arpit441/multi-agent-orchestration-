@@ -7,46 +7,78 @@ from typing import Any
 from agent_orchestrator.core.budget import ensure_budget_state
 from agent_orchestrator.core.state import State
 
-# Logical plan step types → concrete graph node names (must exist in the graph).
+# Legacy logical types → graph nodes (optional on plan steps; prefer explicit ``node``).
 PLAN_TYPE_TO_NODE: dict[str, str] = {
     "research": "researcher",
     "write": "writer",
     "critic": "critic",
 }
 
+# Specialists the research planner may schedule (never includes ``planner`` itself).
+RESEARCH_PLANNABLE_NODES: frozenset[str] = frozenset(
+    {
+        "knowledge_lookup",
+        "researcher",
+        "writer",
+        "source_guard",
+        "critic",
+        "deliver",
+    }
+)
+
 FAST_PATH_PLAN: list[dict[str, Any]] = [
     {
         "step_id": "1",
-        "type": "research",
-        "reason": "Single bounded research pass (budget-aware fast path)",
+        "node": "knowledge_lookup",
+        "reason": "Quick scan of uploaded docs",
     },
     {
         "step_id": "2",
-        "type": "write",
-        "reason": "Draft report without extra debate loops",
+        "node": "researcher",
+        "reason": "Single bounded research pass (budget-aware fast path)",
     },
     {
         "step_id": "3",
-        "type": "critic",
-        "reason": "One quality check",
+        "node": "writer",
+        "reason": "Draft report without extra debate loops",
+    },
+    {
+        "step_id": "4",
+        "node": "deliver",
+        "reason": "Hand off the answer",
     },
 ]
 
 AGENTIC_PATH_PLAN: list[dict[str, Any]] = [
     {
         "step_id": "1",
-        "type": "research",
-        "reason": "Full ReAct research with tools",
+        "node": "knowledge_lookup",
+        "reason": "Check organisation knowledge first",
     },
     {
         "step_id": "2",
-        "type": "write",
-        "reason": "Draft grounded report",
+        "node": "researcher",
+        "reason": "Full ReAct research with tools",
     },
     {
         "step_id": "3",
-        "type": "critic",
-        "reason": "Quality gate (may revise via static edges)",
+        "node": "writer",
+        "reason": "Draft grounded report",
+    },
+    {
+        "step_id": "4",
+        "node": "source_guard",
+        "reason": "Keep only verified citation URLs",
+    },
+    {
+        "step_id": "5",
+        "node": "critic",
+        "reason": "Quality gate",
+    },
+    {
+        "step_id": "6",
+        "node": "deliver",
+        "reason": "Hand off the answer",
     },
 ]
 
@@ -58,6 +90,14 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _step_to_node(item: dict[str, Any]) -> str | None:
+    raw_node = str(item.get("node") or "").strip()
+    if raw_node:
+        return raw_node
+    step_type = str(item.get("type") or "").strip().lower()
+    return PLAN_TYPE_TO_NODE.get(step_type)
+
+
 def _normalize_steps(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
@@ -65,54 +105,112 @@ def _normalize_steps(raw: Any) -> list[dict[str, Any]]:
     for idx, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
             continue
-        step_type = str(item.get("type") or "").strip().lower()
-        if step_type not in PLAN_TYPE_TO_NODE:
+        node = _step_to_node(item)
+        if not node:
             continue
-        out.append(
-            {
-                "step_id": str(item.get("step_id") or idx),
-                "type": step_type,
-                "reason": str(item.get("reason") or ""),
-            }
-        )
+        step: dict[str, Any] = {
+            "step_id": str(item.get("step_id") or idx),
+            "node": node,
+            "reason": str(item.get("reason") or ""),
+        }
+        step_type = str(item.get("type") or "").strip().lower()
+        if step_type in PLAN_TYPE_TO_NODE:
+            step["type"] = step_type
+        out.append(step)
     return out
+
+
+def finalize_plan_steps(plan_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep planner order; drop unknown nodes and repeat visits (first wins)."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for step in plan_steps:
+        node = str(step.get("node") or _step_to_node(step) or "").strip()
+        if not node or node in seen:
+            continue
+        seen.add(node)
+        item: dict[str, Any] = {
+            "step_id": str(len(out) + 1),
+            "node": node,
+            "reason": str(step.get("reason") or "").strip(),
+        }
+        if step.get("type"):
+            item["type"] = step["type"]
+        out.append(item)
+    return out
+
+
+def ensure_quality_pipeline_steps(
+    plan: list[dict[str, Any]],
+    *,
+    recommendation: str,
+    fact_check: bool,
+    debate_loop: bool,
+) -> list[dict[str, Any]]:
+    """Keep planner order but add verifier (and source guard) when quality path is expected."""
+    require_verifier = recommendation == "agentic_path" or debate_loop
+    if not require_verifier or not plan:
+        return plan
+    nodes = [str(s.get("node")) for s in plan]
+    if "writer" not in nodes:
+        return plan
+
+    steps = [dict(s) for s in plan]
+
+    if fact_check and "source_guard" not in nodes:
+        for i, s in enumerate(steps):
+            if s.get("node") == "writer":
+                steps.insert(
+                    i + 1,
+                    {
+                        "node": "source_guard",
+                        "reason": "Verify citations against search results",
+                    },
+                )
+                break
+
+    nodes = [str(s.get("node")) for s in steps]
+    if "critic" not in nodes:
+        deliver_idx = next(
+            (i for i, s in enumerate(steps) if s.get("node") == "deliver"),
+            len(steps),
+        )
+        steps.insert(
+            deliver_idx,
+            {
+                "node": "critic",
+                "reason": "Score report quality before delivery",
+            },
+        )
+
+    return finalize_plan_steps(steps)
+
+
+def canonicalize_plan(plan_steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Backward-compatible alias — order is no longer forced to research → write → critic."""
+    normalized = _normalize_steps(plan_steps)
+    return finalize_plan_steps(normalized)
 
 
 def expand_plan_to_nodes(
     plan_steps: list[dict[str, Any]],
     available_nodes: set[str],
     *,
-    include_source_guard: bool = True,
+    include_source_guard: bool = True,  # noqa: ARG001 — kept for call-site compatibility
 ) -> list[str]:
-    """Turn logical plan steps into an ordered list of graph node names.
-
-    Always prefixes ``knowledge_lookup`` when present, and inserts ``source_guard``
-    after each ``writer`` step when that node exists and fact-check is enabled.
-    """
+    """Map plan steps to graph node names in planner order (no auto-injected agents)."""
     queue: list[str] = []
-    if "knowledge_lookup" in available_nodes:
-        queue.append("knowledge_lookup")
-
     for step in plan_steps:
-        node = PLAN_TYPE_TO_NODE.get(str(step.get("type") or "").lower())
+        node = str(step.get("node") or _step_to_node(step) or "")
         if not node or node not in available_nodes:
             continue
         if queue and queue[-1] == node:
             continue
         queue.append(node)
-        if (
-            node == "writer"
-            and include_source_guard
-            and "source_guard" in available_nodes
-        ):
-            queue.append("source_guard")
 
-    # Drop consecutive duplicates (e.g. repeated guards).
-    deduped: list[str] = []
-    for name in queue:
-        if not deduped or deduped[-1] != name:
-            deduped.append(name)
-    return deduped
+    if "deliver" in available_nodes and (not queue or queue[-1] != "deliver"):
+        queue.append("deliver")
+    return queue
 
 
 def seed_fallback_plan(state: State, *, reason: str = "") -> None:
@@ -124,7 +222,7 @@ def seed_fallback_plan(state: State, *, reason: str = "") -> None:
     state.set("plan_recommendation", "fast_path")
     state.set(
         "plan_reasoning",
-        f"Fallback plan used ({note}). Continuing with a bounded research → write → critic path.",
+        f"Fallback plan used ({note}). Continuing with a bounded fast-path team.",
     )
     state.set("estimated_tokens", 2500)
     state.set("estimated_time_ms", 45_000)
@@ -193,6 +291,19 @@ def apply_planner_result(state: State, *, available_nodes: set[str] | None = Non
 
     if not plan:
         plan = list(FAST_PATH_PLAN if recommendation == "fast_path" else AGENTIC_PATH_PLAN)
+    else:
+        plan = finalize_plan_steps(plan)
+        if not plan:
+            plan = list(FAST_PATH_PLAN if recommendation == "fast_path" else AGENTIC_PATH_PLAN)
+
+    fact_check = feature_enabled(state, "fact_check_critic", True)
+    debate_loop = feature_enabled(state, "debate_loop", False)
+    plan = ensure_quality_pipeline_steps(
+        plan,
+        recommendation=recommendation,
+        fact_check=fact_check,
+        debate_loop=debate_loop,
+    )
 
     # Persist planner artifacts (checkpointed with the rest of state).
     state.set("execution_plan", plan)
@@ -226,12 +337,7 @@ def apply_planner_result(state: State, *, available_nodes: set[str] | None = Non
         return False
 
     nodes = available_nodes or set()
-    include_guard = feature_enabled(state, "fact_check_critic", True)
-    queue = (
-        expand_plan_to_nodes(plan, nodes, include_source_guard=include_guard)
-        if nodes
-        else []
-    )
+    queue = expand_plan_to_nodes(plan, nodes) if nodes else []
     # Only activate dynamic plan when we can resolve at least one step to a graph node.
     if not queue:
         state.set("use_dynamic_plan", False)

@@ -141,7 +141,7 @@ WORKFLOWS: dict[str, Workflow] = {
     "support_resolution": Workflow(
         id="support_resolution",
         label="Customer Support Resolution Network",
-        description="Frontline → sentiment → FAQ / Technical / Billing specialists → escalate if needed.",
+        description="Frontline → sentiment cost-router → Fast (cheap) or deep specialists → verifier → escalate if needed.",
         input_mode="support",
         default_config=SUPPORT_DEFAULT,
     ),

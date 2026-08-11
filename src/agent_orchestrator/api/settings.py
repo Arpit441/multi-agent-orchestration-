@@ -16,6 +16,9 @@ class Settings(BaseSettings):
 
     gemini_api_key: str = ""
     gemini_model: str = "gemini-flash-lite-latest"
+    # Prefer Groq when GROQ_API_KEY is set (handy when Gemini quota is exhausted).
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
     database_path: str = "data/orchestrator.db"
     knowledge_db_path: str = "data/knowledge.db"
     host: str = "0.0.0.0"

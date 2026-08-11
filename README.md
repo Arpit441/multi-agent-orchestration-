@@ -186,9 +186,14 @@ GEMINI_MODEL=gemini-flash-lite-latest
 # If flash-lite hangs in your region, try:
 # GEMINI_MODEL=gemini-2.0-flash
 GEMINI_HTTP_TIMEOUT_MS=45000
+
+# Prefer Groq when set (use if Gemini quota is exhausted)
+GROQ_API_KEY=your_groq_key_here
+GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_HTTP_TIMEOUT_MS=45000
 ```
 
-> Use a current Gemini model. Prefer a stable Flash model if free-tier `flash-lite` hangs or returns `429`.
+> Use a current Gemini model, **or** set `GROQ_API_KEY` to run on Groq instead (`llama-3.3-70b-versatile` by default). When `GROQ_API_KEY` is present, Groq is preferred over Gemini.
 
 ### 2. Run locally
 
@@ -202,11 +207,16 @@ API docs: **http://localhost:8000/docs**
 
 ### 3. Tests
 
+Install dev dependencies first (includes pytest):
+
 ```bash
+pip install -e ".[dev]"
 pytest -q
 ```
 
-Coverage includes graph transitions, retries/timeouts, planner, ReAct researcher, budget/circuit breaker, workflow config presets, telemetry, HITL revise, fixer recovery, crash resume, knowledge, and Zendesk sim.
+On push/PR, GitHub Actions runs the same test suite (see `.github/workflows/ci.yml`).
+
+Coverage includes graph transitions, retries/timeouts, planner, ReAct researcher, **LLM streaming (markdown vs JSON)**, budget/circuit breaker, workflow config presets, telemetry, HITL revise, fixer recovery, crash resume, knowledge, and Zendesk sim.
 
 ### 4. Docker deploy
 
@@ -226,8 +236,9 @@ Persist the `orchestrator_data` volume so runs survive restarts. Same image work
 
 - **Workflow-first landing** — pick Research Report or Customer Support before composing
 - **Always-visible run options** — budget pill + Deep research / Human review toggles
-- **Chat-style execution** — user prompt, live progress, final answer
-- **Report | Activity views** — completed runs default to a full-width report; activity shows agent progress
+- **Chat-style execution** — user prompt, live progress, final answer; failed steps show a plain-language error plus **Technical details** (raw message)
+- **Report | Agent team views** — completed runs default to **Agent team** so handoffs stay visible; switch to Report for the polished answer
+- **Agent team pipeline** — horizontal orchestration map + right-rail run plan; click a step to jump to that agent in the thread
 - **Cost strip** — token usage bar, estimated USD, latency, fast vs agentic path
 - **Circuit-breaker banner** when the run switches to fast fallback
 - **Right-side Agents rail** — expand reasoning, intermediate results, and handoffs

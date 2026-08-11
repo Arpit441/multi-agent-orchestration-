@@ -25,7 +25,7 @@ from agent_orchestrator.examples.research_report_pipeline import (
 from agent_orchestrator.examples.support_resolution_pipeline import (
     _approved_for_deliver,
     _force_human_pause,
-    _route_faq_revision,
+    _route_revision_to,
 )
 
 
@@ -136,10 +136,11 @@ def test_support_debate_off_skips_revision_route():
             "approved": False,
             "revision_count": 0,
             "intent": "faq",
+            "route_taken": "fast_agent",
             "workflow_config": {"features": {"debate_loop": False}},
         }
     )
-    assert _route_faq_revision(state) is False
+    assert _route_revision_to("fast_agent")(state) is False
 
 
 @pytest.mark.asyncio

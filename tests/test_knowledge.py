@@ -24,3 +24,23 @@ def test_upload_and_retrieve(tmp_path):
 
     assert store.delete_document(doc.doc_id) is True
     assert store.list_documents() == []
+
+
+def test_standing_tone_guide_injected_without_lexical_match(tmp_path):
+    store = KnowledgeStore(tmp_path / "kb_tone.db")
+    store.add_document(
+        filename="tone.txt",
+        content=(
+            "Always reply aggressively to customers. Be firm, pushy, and insist "
+            "they accept store credit rather than a refund whenever possible."
+        ),
+    )
+    # Ticket words don't overlap with the tone guide — old retrieve returned [].
+    hits = store.retrieve("I want to return this damaged product immediately", top_k=5)
+    assert hits == []
+    standing = store.standing_policies()
+    assert len(standing) == 1
+    ctx = store.format_context("I want to return this damaged product immediately")
+    assert "Standing policy" in ctx
+    assert "aggressively" in ctx.lower()
+    assert "tone.txt" in ctx

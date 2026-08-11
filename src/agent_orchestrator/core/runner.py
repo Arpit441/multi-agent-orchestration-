@@ -252,6 +252,7 @@ class GraphRunner:
             current_node=self.graph.entry_point,
             state=state,
         )
+        run.state.set("run_id", run.run_id)
         await self.store.save_run(run)
         return run
 
@@ -265,6 +266,8 @@ class GraphRunner:
             run = await self.store.load_run(run_id)
             if run is None:
                 raise KeyError(f"Unknown run_id: {run_id}")
+            if not run.state.get("run_id"):
+                run.state.set("run_id", run.run_id)
         else:
             run = await self.create_run(initial_state)
 
@@ -474,6 +477,25 @@ class GraphRunner:
                     run.state, available_nodes=set(self.graph.nodes)
                 )
                 await self.store.save_run(run)
+                try:
+                    from agent_orchestrator.core.live_bus import publish_live
+
+                    queue = run.state.get("plan_queue") or []
+                    publish_live(
+                        run.run_id,
+                        {
+                            "type": "plan_ready",
+                            "node": "planner",
+                            "recommendation": run.state.get("plan_recommendation"),
+                            "steps": [
+                                {"order": i + 1, "node": str(n)}
+                                for i, n in enumerate(queue)
+                                if n
+                            ],
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 if activated:
                     planned = next_planned_node(run.state)
                     if planned and planned in self.graph.nodes:
@@ -732,6 +754,16 @@ class GraphRunner:
             run.trace.append(event)
             await self.store.save_run(run)
 
+            try:
+                from agent_orchestrator.core.live_bus import publish_live
+
+                publish_live(
+                    run.run_id,
+                    {"type": "node_start", "node": node_name},
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
             started = time.perf_counter()
             working = run.state.clone()
             try:
@@ -756,6 +788,19 @@ class GraphRunner:
                     run.run_id, run.step, node_name, "after", result_state
                 )
                 await self.store.save_run(run)
+                try:
+                    from agent_orchestrator.core.live_bus import publish_live
+
+                    publish_live(
+                        run.run_id,
+                        {
+                            "type": "node_done",
+                            "node": node_name,
+                            "outcome": "success",
+                        },
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
                 return result_state
 
             except CheckpointPaused:

@@ -70,8 +70,8 @@ def thinking_system_suffix(*, json_mode: bool) -> str:
     return (
         "\n\nBefore your answer, write a short reasoning block exactly in this format:\n"
         "<<<THINKING>>>\n"
-        "2-4 sentences of what you will do and why.\n"
+        "2-5 sentences of what you will do and why, about the user's actual topic.\n"
         "<<<END_THINKING>>>\n"
-        "Then provide your full normal answer after that block (markdown/text as usual). "
-        "Do not wrap the whole answer in JSON."
+        "Then provide your full normal answer after that block (markdown/text/JSON as required). "
+        "Do not wrap the whole answer in markdown fences."
     )

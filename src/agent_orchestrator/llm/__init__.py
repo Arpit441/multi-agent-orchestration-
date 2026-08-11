@@ -1,4 +1,4 @@
-"""Gemini LLM client wrapper."""
+"""LLM client wrappers (Gemini + Groq)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 
 @dataclass
@@ -17,6 +17,26 @@ class GenerateResult:
     tokens_used: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+
+
+class LLMClient(Protocol):
+    """Shared surface used by agent nodes."""
+
+    async def generate(
+        self,
+        *,
+        system: str,
+        user: str,
+        temperature: float = 0.4,
+    ) -> GenerateResult: ...
+
+    async def generate_json(
+        self,
+        *,
+        system: str,
+        user: str,
+        temperature: float = 0.2,
+    ) -> tuple[dict[str, Any], int]: ...
 
 
 def _estimate_tokens(text: str) -> int:
@@ -54,6 +74,8 @@ def _usage_from_response(response: Any, prompt_text: str, output_text: str) -> t
 
 class GeminiClient:
     """Thin wrapper around the Google GenAI SDK."""
+
+    provider = "gemini"
 
     def __init__(
         self,
@@ -120,6 +142,20 @@ class GeminiClient:
 
         return await asyncio.to_thread(_call)
 
+    async def generate_stream(
+        self,
+        *,
+        system: str,
+        user: str,
+        temperature: float = 0.4,
+    ):
+        """Gemini fallback: one-shot yield (no native stream wired yet)."""
+        result = await self.generate(
+            system=system, user=user, temperature=temperature
+        )
+        if result.text:
+            yield result.text
+
     async def generate_json(
         self,
         *,
@@ -133,6 +169,154 @@ class GeminiClient:
             temperature=temperature,
         )
         return extract_json(result.text), result.tokens_used
+
+
+class GroqClient:
+    """OpenAI-compatible chat completions against the Groq API."""
+
+    provider = "groq"
+    DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        *,
+        base_url: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        self.api_key = api_key or os.getenv("GROQ_API_KEY", "")
+        self.model = model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+        self.base_url = (
+            base_url or os.getenv("GROQ_BASE_URL", self.DEFAULT_BASE_URL)
+        ).rstrip("/")
+        if timeout_seconds is not None:
+            self.timeout_seconds = timeout_seconds
+        else:
+            self.timeout_seconds = float(os.getenv("GROQ_HTTP_TIMEOUT_MS", "45000")) / 1000.0
+
+    async def generate(
+        self,
+        *,
+        system: str,
+        user: str,
+        temperature: float = 0.4,
+    ) -> GenerateResult:
+        # Non-stream convenience wrapper around generate_stream.
+        chunks: list[str] = []
+        async for piece in self.generate_stream(
+            system=system, user=user, temperature=temperature
+        ):
+            chunks.append(piece)
+        text = "".join(chunks).strip()
+        if not text:
+            raise RuntimeError("Empty Groq response text")
+        total = _estimate_tokens(system) + _estimate_tokens(user) + _estimate_tokens(text)
+        return GenerateResult(
+            text=text,
+            tokens_used=total,
+            prompt_tokens=_estimate_tokens(system) + _estimate_tokens(user),
+            completion_tokens=_estimate_tokens(text),
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system: str,
+        user: str,
+        temperature: float = 0.4,
+    ):
+        """Yield text deltas from Groq chat completions (OpenAI stream protocol)."""
+        import json as _json
+
+        import httpx
+
+        if not self.api_key:
+            raise RuntimeError(
+                "GROQ_API_KEY is not set. Add it to your environment or .env file."
+            )
+
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "temperature": temperature,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": system.strip()},
+                {"role": "user", "content": user.strip()},
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            async with client.stream("POST", url, headers=headers, json=payload) as response:
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    detail = (await exc.response.aread()).decode("utf-8", errors="replace")[:400]
+                    raise RuntimeError(
+                        f"Groq API error {exc.response.status_code}: {detail}"
+                    ) from exc
+
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = _json.loads(data)
+                    except _json.JSONDecodeError:
+                        continue
+                    try:
+                        delta = obj["choices"][0].get("delta") or {}
+                        piece = delta.get("content") or ""
+                    except (KeyError, IndexError, TypeError):
+                        piece = ""
+                    if piece:
+                        yield piece
+
+    async def generate_json(
+        self,
+        *,
+        system: str,
+        user: str,
+        temperature: float = 0.2,
+    ) -> tuple[dict[str, Any], int]:
+        result = await self.generate(
+            system=system + "\n\nRespond with valid JSON only. No markdown fences.",
+            user=user,
+            temperature=temperature,
+        )
+        return extract_json(result.text), result.tokens_used
+
+
+def build_llm_client(
+    *,
+    groq_api_key: str = "",
+    groq_model: str = "llama-3.3-70b-versatile",
+    gemini_api_key: str = "",
+    gemini_model: str = "gemini-flash-lite-latest",
+) -> GeminiClient | GroqClient:
+    """Prefer Groq when ``GROQ_API_KEY`` is present; otherwise use Gemini."""
+    groq_key = (groq_api_key or os.getenv("GROQ_API_KEY", "")).strip()
+    if groq_key:
+        return GroqClient(
+            api_key=groq_key,
+            model=groq_model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        )
+    return GeminiClient(
+        api_key=gemini_api_key or None,
+        model=gemini_model,
+    )
 
 
 def _sanitize_json_control_chars(text: str) -> str:
@@ -278,16 +462,22 @@ def _salvage_json_object(text: str) -> dict[str, Any] | None:
     return out
 
 
-_default_client: GeminiClient | None = None
+_default_client: GeminiClient | GroqClient | None = None
 
 
-def get_gemini_client() -> GeminiClient:
+def get_gemini_client() -> GeminiClient | GroqClient:
+    """Return the active LLM client (Groq preferred when ``GROQ_API_KEY`` is set)."""
     global _default_client
     if _default_client is None:
-        _default_client = GeminiClient()
+        _default_client = build_llm_client()
     return _default_client
 
 
-def set_gemini_client(client: GeminiClient | None) -> None:
+def set_gemini_client(client: GeminiClient | GroqClient | None) -> None:
     global _default_client
     _default_client = client
+
+
+# Prefer these names in new code; aliases keep existing call sites working.
+get_llm_client = get_gemini_client
+set_llm_client = set_gemini_client

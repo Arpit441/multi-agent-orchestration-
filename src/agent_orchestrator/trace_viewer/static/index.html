@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=62" />
+  <link rel="stylesheet" href="/static/styles.css?v=89" />
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
@@ -24,41 +24,27 @@
         <button id="new-task-btn" type="button" class="new-task">+ New task</button>
       </div>
 
-      <p class="sidebar-label">History</p>
-      <ul id="run-list" class="run-list"></ul>
-
-      <div class="sidebar-panels">
-        <details id="knowledge-panel" class="sidebar-tool hidden">
-          <summary>Knowledge base</summary>
-          <p class="muted">Upload policy / FAQ / tone guides (.txt, .md, .csv, .pdf).</p>
-          <form id="knowledge-form" class="row" style="align-items:center">
-            <input id="knowledge-file" type="file" accept=".txt,.md,.markdown,.csv,.pdf,text/plain" />
+      <div id="sidebar-company" class="sidebar-company">
+        <p class="sidebar-label">Company</p>
+        <details id="knowledge-panel" class="sidebar-tool sidebar-company-panel">
+          <summary>Knowledge &amp; policies</summary>
+          <p class="sidebar-tool-hint muted">Org-wide docs for agents — tone, refunds, FAQs. Not per customer.</p>
+          <form id="knowledge-form" class="knowledge-form">
+            <label class="knowledge-file-label">
+              <span class="knowledge-file-btn">Choose file</span>
+              <input id="knowledge-file" type="file" accept=".txt,.md,.markdown,.csv,.pdf,text/plain" />
+              <span id="knowledge-file-name" class="knowledge-file-name muted">No file selected</span>
+            </label>
             <button type="submit">Upload</button>
           </form>
           <p id="knowledge-status" class="muted"></p>
           <ul id="knowledge-list" class="knowledge-list"></ul>
         </details>
+      </div>
 
-        <details id="integrations-panel" class="sidebar-tool hidden">
-          <summary>Zendesk (simulated)</summary>
-          <div class="integration-head">
-            <span id="zd-badge" class="pill">disconnected</span>
-            <div class="row">
-              <button id="zd-connect-btn" type="button">Connect</button>
-              <button id="zd-disconnect-btn" type="button" class="ghost hidden">Disconnect</button>
-            </div>
-          </div>
-          <p id="zd-status" class="muted"></p>
-          <div id="zd-connected-block" class="hidden">
-            <div class="row" style="justify-content:space-between; align-items:center">
-              <strong>Inbound tickets</strong>
-              <button id="zd-refresh-btn" type="button" class="ghost">Refresh</button>
-            </div>
-            <ul id="zd-ticket-list" class="knowledge-list"></ul>
-            <strong>Outbound deliveries</strong>
-            <ul id="zd-delivery-list" class="knowledge-list"></ul>
-          </div>
-        </details>
+      <div class="sidebar-customers">
+        <p class="sidebar-label">Customer tickets</p>
+        <ul id="run-list" class="run-list"></ul>
       </div>
 
       <button id="logout-btn" class="sidebar-logout" type="button">Log out</button>
@@ -69,10 +55,11 @@
         <div class="topbar-title">
           <p class="detail-kicker" id="detail-kicker">New task</p>
           <h2 id="detail-title">Ready when you are.</h2>
+          <p id="detail-subtitle" class="detail-subtitle hidden"></p>
         </div>
         <div id="view-switcher" class="view-switcher hidden" role="tablist" aria-label="Workspace view">
           <button type="button" class="view-tab" data-view="report" role="tab" aria-selected="false">Report</button>
-          <button type="button" class="view-tab" data-view="activity" role="tab" aria-selected="false">Activity</button>
+          <button type="button" class="view-tab" data-view="activity" role="tab" aria-selected="false">Agent team</button>
         </div>
         <div id="cost-strip" class="cost-strip hidden" aria-label="Cost and performance">
           <div class="token-bar-track" title="Token budget">
@@ -93,7 +80,7 @@
           <div id="workflow-picker" class="workflow-picker">
             <p class="workflow-eyebrow">Get started</p>
             <h1>Available workflows</h1>
-            <p class="muted">Pick a workflow to start. Agents will think, hand off work, and deliver an answer.</p>
+            <p class="muted">Pick a workflow. A <strong>planner</strong> assigns specialists; each agent reads shared state, acts, and <strong>hands off</strong> to the next — like a small engineering team.</p>
             <div class="workflow-cards" role="list">
               <button type="button" class="workflow-card" data-workflow="research_report" role="listitem">
                 <span class="workflow-card-icon" aria-hidden="true">
@@ -121,22 +108,47 @@
           </div>
 
           <div id="compose-hero" class="compose-hero hidden">
-            <button type="button" id="change-workflow-btn" class="ghost change-workflow">← Change workflow</button>
-            <p id="compose-hero-desc" class="muted compose-hero-desc">Ask anything for a detailed report at one place.</p>
+            <button type="button" id="change-workflow-btn" class="ghost change-workflow hidden">← Change workflow</button>
+            <p id="compose-hero-eyebrow" class="workflow-eyebrow compose-hero-eyebrow">Get started</p>
+            <h1 id="compose-hero-title" class="compose-hero-title">Customer support</h1>
+            <p id="compose-hero-desc" class="muted compose-hero-desc">
+              Describe the customer issue — agents triage, route to fast or deep specialists, verify quality, and draft a policy-aware reply.
+            </p>
           </div>
         </div>
 
         <div id="user-prompt" class="user-prompt"></div>
 
-        <ol id="simple-progress" class="simple-progress hidden" aria-label="Progress"></ol>
+        <div id="active-agent-spotlight" class="active-agent-spotlight hidden" aria-live="polite">
+          <span class="spotlight-pulse" aria-hidden="true"></span>
+          <span id="active-agent-spotlight-text">Agent working…</span>
+        </div>
 
-        <section id="live-log" class="live-log hidden" aria-label="Live execution log">
-          <header class="live-log-header">
-            <h3>Live execution</h3>
-            <button id="live-log-copy" class="ghost" type="button" title="Copy log">⧉</button>
-          </header>
-          <ul id="live-log-list" class="live-log-list"></ul>
+        <div id="main-chat-feed" class="main-chat-feed hidden" aria-live="polite" aria-label="Agent conversation"></div>
+
+        <section id="team-orchestration" class="team-orchestration hidden" aria-label="Multi-agent pipeline">
+          <div class="team-orchestration-head">
+            <h3 class="team-orchestration-title">Agent team pipeline</h3>
+            <p id="team-orchestration-lead" class="team-orchestration-lead muted">
+              Updates from your plan — specialists run in this order
+            </p>
+          </div>
+          <ol id="team-orchestration-steps" class="team-orchestration-steps" role="list"></ol>
         </section>
+
+        <section id="plan-board" class="plan-board hidden" aria-label="Execution plan">
+          <header class="plan-board-header">
+            <div class="plan-board-title-row">
+              <h3>Execution plan</h3>
+              <span id="plan-board-badge" class="plan-board-badge">Waiting</span>
+            </div>
+            <p id="plan-board-summary" class="plan-board-summary muted">Planner is deciding which agents to run…</p>
+          </header>
+          <ol id="plan-board-steps" class="plan-board-steps"></ol>
+          <p id="plan-board-sync" class="plan-board-sync muted"></p>
+        </section>
+
+        <ol id="simple-progress" class="simple-progress hidden" aria-label="Progress"></ol>
 
         <div id="delivered-banner" class="delivered-banner hidden">
           <div>
@@ -149,9 +161,9 @@
         <div id="paused-banner" class="paused-banner hidden">
           <div>
             <strong>Needs your review</strong>
-            <p>Quality stayed below threshold — open Agents on the right to decide, or use Review.</p>
+            <p>A review popup should appear — click below if you closed it.</p>
           </div>
-          <button id="open-modal-btn" type="button">Review &amp; decide</button>
+          <button id="open-modal-btn" type="button">Open review</button>
         </div>
 
         <section class="answer-section hidden" id="answer-section">
@@ -178,8 +190,7 @@
 
       <form id="start-form" class="composer composer-awaiting">
         <div id="support-fields" class="composer-extra hidden">
-          <input id="customer-name" value="Priya Sharma" maxlength="120" placeholder="Customer name" />
-          <input id="ticket-subject" maxlength="300" placeholder="Ticket subject (e.g. Charged twice for Pro)" />
+          <input id="customer-name" maxlength="120" placeholder="Enter your name" />
         </div>
         <div class="composer-bar">
           <div class="composer-selects">
@@ -227,8 +238,16 @@
       </form>
     </main>
 
-    <aside id="right-panel" class="right-panel hidden" aria-label="Resources and agents">
-      <details id="resources-fold" class="side-fold">
+    <aside id="right-panel" class="right-panel hidden" aria-label="Run plan and resources">
+      <section id="run-pipeline-rail" class="pipeline-rail hidden" aria-label="Agent pipeline">
+        <header class="pipeline-rail-header">
+          <h3>Run plan</h3>
+          <p id="pipeline-rail-sub" class="muted pipeline-rail-sub">Queued agents</p>
+        </header>
+        <ol id="pipeline-steps" class="pipeline-steps"></ol>
+      </section>
+
+      <details id="resources-fold" class="side-fold resources-rail">
         <summary>
           <span>Resources <span id="sources-count" class="sources-count">(0)</span></span>
           <button id="sources-copy-btn" class="ghost sources-copy" type="button" title="Copy sources">⧉</button>
@@ -238,20 +257,13 @@
           <p id="sources-empty" class="muted sources-empty">No web sources for this run yet.</p>
         </div>
       </details>
-
-      <section class="agents-rail">
-        <header class="agents-rail-header">
-          <h3>Agents</h3>
-        </header>
-        <div id="agent-chat" class="agent-chat"></div>
-      </section>
     </aside>
   </div>
 
-  <!-- Approval modal (fallback; primary review happens inline in chat) -->
+  <!-- Human review modal (auto-opens when a run needs approval) -->
   <div id="hitl-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="hitl-title">
     <div class="modal-backdrop" data-close-modal></div>
-    <div class="modal-card">
+    <div class="modal-card" tabindex="-1">
       <header class="modal-header">
         <div>
           <h3 id="hitl-title">Human checkpoint</h3>
@@ -275,6 +287,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=62"></script>
+  <script src="/static/app.js?v=89"></script>
 </body>
 </html>

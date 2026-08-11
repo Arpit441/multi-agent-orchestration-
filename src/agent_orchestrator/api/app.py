@@ -25,7 +25,7 @@ from agent_orchestrator.examples.research_report_pipeline import build_research_
 from agent_orchestrator.examples.support_resolution_pipeline import (
     build_support_resolution_graph,
 )
-from agent_orchestrator.llm import GeminiClient, set_gemini_client
+from agent_orchestrator.llm import build_llm_client, set_gemini_client
 from agent_orchestrator.persistence import SQLiteStore
 from agent_orchestrator.knowledge import get_knowledge_store, set_knowledge_store, KnowledgeStore
 
@@ -60,10 +60,22 @@ def create_app() -> FastAPI:
         os.environ["GEMINI_API_KEY"] = settings.gemini_api_key
     if settings.gemini_model:
         os.environ["GEMINI_MODEL"] = settings.gemini_model
+    if settings.groq_api_key:
+        os.environ["GROQ_API_KEY"] = settings.groq_api_key
+    if settings.groq_model:
+        os.environ["GROQ_MODEL"] = settings.groq_model
 
-    set_gemini_client(
-        GeminiClient(api_key=settings.gemini_api_key or None, model=settings.gemini_model)
+    # Prefer Groq whenever GROQ_API_KEY is present (Gemini quota / region issues).
+    llm = build_llm_client(
+        groq_api_key=settings.groq_api_key,
+        groq_model=settings.groq_model,
+        gemini_api_key=settings.gemini_api_key,
+        gemini_model=settings.gemini_model,
     )
+    set_gemini_client(llm)
+    provider = getattr(llm, "provider", type(llm).__name__)
+    model = getattr(llm, "model", "?")
+    print(f"[agent-orchestrator] LLM provider={provider} model={model}")
 
     set_knowledge_store(KnowledgeStore(settings.knowledge_db_path))
     _ = get_knowledge_store()  # ensure ready

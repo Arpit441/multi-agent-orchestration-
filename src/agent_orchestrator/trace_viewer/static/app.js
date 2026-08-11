@@ -13,14 +13,54 @@ const PIPELINE_NODES = {
     "knowledge_lookup",
     "frontline",
     "sentiment",
-    "faq_agent",
+    "fast_agent",
     "technical_agent",
     "billing_agent",
+    "account_agent",
+    "outage_agent",
+    "integration_agent",
     "quality_critic",
     "human_escalate",
     "deliver",
   ],
 };
+
+/** Workflows on the landing picker / composer (API may still register others). */
+const UI_VISIBLE_WORKFLOWS = ["support_resolution"];
+
+function isWorkflowVisibleInUi(workflowId) {
+  return UI_VISIBLE_WORKFLOWS.includes(workflowId);
+}
+
+function applyWorkflowPickerVisibility() {
+  const single = UI_VISIBLE_WORKFLOWS.length === 1;
+  const cards = document.querySelectorAll(".workflow-card[data-workflow]");
+  let visibleCount = 0;
+  cards.forEach((btn) => {
+    const on = isWorkflowVisibleInUi(btn.dataset.workflow);
+    btn.classList.toggle("hidden", !on);
+    if (on) visibleCount += 1;
+  });
+  document.querySelector(".workflow-cards")?.classList.toggle("workflow-cards--single", visibleCount <= 1);
+  document.getElementById("change-workflow-btn")?.classList.toggle("hidden", single);
+  document.getElementById("workflow-picker")?.classList.toggle("hidden", single);
+
+  const heroEyebrow = document.getElementById("compose-hero-eyebrow");
+  const heroTitle = document.getElementById("compose-hero-title");
+  heroEyebrow?.classList.toggle("hidden", !single);
+  heroTitle?.classList.toggle("hidden", !single);
+
+  const picker = document.getElementById("workflow-picker");
+  const h1 = picker?.querySelector("h1");
+  const lead = picker?.querySelector("p.muted");
+  if (!single && h1) {
+    h1.textContent = "Available workflows";
+  }
+  if (!single && lead) {
+    lead.innerHTML =
+      "Pick a workflow. A <strong>planner</strong> assigns specialists; each agent reads shared state, acts, and <strong>hands off</strong> to the next.";
+  }
+}
 
 /** Plain-language labels for the default UI. */
 const AGENT_META = {
@@ -35,10 +75,14 @@ const AGENT_META = {
   human_approve: { icon: "👤", label: "You", role: "Human review (below threshold)" },
   deliver: { icon: "📦", label: "Deliver", role: "Final answer" },
   frontline: { icon: "🎫", label: "Frontline", role: "Classifies the ticket" },
-  sentiment: { icon: "💬", label: "Sentiment", role: "Checks urgency and tone" },
-  faq_agent: { icon: "📘", label: "FAQ", role: "Drafts FAQ-style replies" },
-  technical_agent: { icon: "🛠️", label: "Technical", role: "Diagnoses technical issues" },
-  billing_agent: { icon: "💳", label: "Billing", role: "Handles billing questions" },
+  sentiment: { icon: "💬", label: "Sentiment", role: "Tone + cost routing (fast vs deep)" },
+  faq_agent: { icon: "📘", label: "FAQ", role: "Legacy FAQ specialist (alias of Fast)" },
+  fast_agent: { icon: "⚡", label: "Fast", role: "Cheap path — FAQ / simple policy" },
+  technical_agent: { icon: "🛠️", label: "Technical", role: "Deep path — product troubleshooting" },
+  billing_agent: { icon: "💳", label: "Billing", role: "Deep path — refunds & invoices" },
+  account_agent: { icon: "🔑", label: "Account", role: "Deep path — login & access" },
+  outage_agent: { icon: "📉", label: "Outage", role: "Deep path — status / incidents" },
+  integration_agent: { icon: "🔌", label: "Integration", role: "Deep path — API / webhooks" },
   quality_critic: { icon: "✅", label: "Verifier", role: "Checks reply quality" },
   human_escalate: { icon: "👤", label: "You", role: "Human review before sending" },
 };
@@ -55,10 +99,14 @@ const AGENT_TOOLS = {
   human_approve: "Human review",
   deliver: "Delivery",
   frontline: "Ticket context",
-  sentiment: "Sentiment analysis",
+  sentiment: "Sentiment + complexity router",
   faq_agent: "Knowledge base",
+  fast_agent: "Policy / FAQ (cheap)",
   technical_agent: "Knowledge base",
   billing_agent: "Policy lookup",
+  account_agent: "Account policy",
+  outage_agent: "Status playbook",
+  integration_agent: "API playbook",
   quality_critic: "Quality rubric",
   human_escalate: "Human review",
 };
@@ -79,7 +127,15 @@ const USER_STAGES = {
       id: "draft",
       label: "Draft",
       icon: "✍️",
-      nodes: ["faq_agent", "technical_agent", "billing_agent"],
+      nodes: [
+        "fast_agent",
+        "technical_agent",
+        "billing_agent",
+        "account_agent",
+        "outage_agent",
+        "integration_agent",
+        "faq_agent",
+      ],
     },
     {
       id: "verify",
@@ -105,13 +161,314 @@ const agentCardOpenPrefs = new Map();
 /** @type {string|null} workflow chosen on the landing picker before composer shows */
 let selectedWorkflow = null;
 let pollTimer = null;
+/** @type {EventSource | null} */
+let liveSource = null;
+/** @type {string} */
+let liveRunId = "";
+/** Accumulated live thinking text per node while SSE streams */
+const liveThinkingBuf = new Map();
+
+const SYSTEM_TRACE_NODES = new Set(["workflow_config", "circuit_breaker"]);
+
+/** Staged Activity feed: finish plan reveal, then show agents one-by-one. */
+const runPresentation = {
+  runId: null,
+  planLocked: false,
+  /** Inclusive index into traceEventsForRun(); Infinity = show all */
+  eventCutoff: Infinity,
+  revealing: false,
+  /** While revealing, only this node may use live SSE cards */
+  liveNode: null,
+  /** Show this trace index as "running" briefly before the recorded outcome */
+  forceRunningIdx: -1,
+  /** Graph node names from plan_ready SSE until state.plan_queue is checkpointed */
+  plannedQueue: [],
+};
+let handlePlanReadyBusy = null;
+let agentRevealGeneration = 0;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function traceEventsForRun(run) {
+  return (run.trace || []).filter((ev) => !SYSTEM_TRACE_NODES.has(ev.node_name));
+}
+
+function lastPlannerTraceIndex(events) {
+  let i = -1;
+  events.forEach((ev, idx) => {
+    if (ev.node_name === "planner") i = idx;
+  });
+  return i;
+}
+
+function lastTraceEventForNode(run, nodeName) {
+  const events = traceEventsForRun(run);
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i].node_name === nodeName) return events[i];
+  }
+  return null;
+}
+
+function visibleTraceEvents(run) {
+  const events = traceEventsForRun(run);
+  if (runPresentation.runId !== run.run_id || runPresentation.eventCutoff === Infinity) {
+    return events;
+  }
+  if (runPresentation.eventCutoff < 0) return [];
+  return events.filter((_, idx) => idx <= runPresentation.eventCutoff);
+}
+
+function traceEventForDisplay(run, ev, idx) {
+  if (
+    runPresentation.revealing &&
+    runPresentation.runId === run.run_id &&
+    idx === runPresentation.forceRunningIdx
+  ) {
+    return { ...ev, outcome: "running", error: null };
+  }
+  return ev;
+}
+
+function isFirstTraceIndexForNode(events, idx) {
+  const name = events[idx]?.node_name;
+  if (!name) return true;
+  for (let i = 0; i < idx; i += 1) {
+    if (events[i].node_name === name) return false;
+  }
+  return true;
+}
+
+function presentationPaceMs({ first = 6500, retry = 2400, done = 2000, handoff = 1100 } = {}) {
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+    return { work: 400, done: 200, handoff: 100 };
+  }
+  return { work: first, retry, done, handoff };
+}
+
+function isRunSettled(run) {
+  return Boolean(run && ["COMPLETED", "FAILED"].includes(run.status));
+}
+
+function shouldHideHandoffs() {
+  return Boolean(selectedRunId && document.querySelector(".chat-app.has-sources"));
+}
+
+function showAgentSpotlight(nodeName, subtitle = "Working on this step…") {
+  if (shouldHideHandoffs()) return;
+  const bar = document.getElementById("active-agent-spotlight");
+  const text = document.getElementById("active-agent-spotlight-text");
+  if (!bar || !text || !nodeName) return;
+  const meta = AGENT_META[nodeName] || { label: nodeName, icon: "•" };
+  text.textContent = `${meta.icon} ${meta.label} Agent — ${subtitle}`;
+  bar.dataset.node = nodeName;
+  bar.classList.remove("hidden");
+}
+
+function hideAgentSpotlight() {
+  document.getElementById("active-agent-spotlight")?.classList.add("hidden");
+}
+
+async function scheduleAgentSequenceAfterPlan(runId) {
+  if (runPresentation.revealing || handlePlanReadyBusy === runId) return;
+  runPresentation.runId = runId;
+  const run = await api(`/api/runs/${runId}`);
+  const events = traceEventsForRun(run);
+  const lastPlanner = lastPlannerTraceIndex(events);
+  runPresentation.eventCutoff = lastPlanner >= 0 ? lastPlanner : -1;
+  runPresentation.planLocked = false;
+  setWorkspaceView("activity", { persist: false, status: run.status });
+  await sleep(350);
+  await advanceAgentReveal(runId);
+}
+
+function activityThreadEl() {
+  return document.getElementById("thread");
+}
+
+function userNearActivityBottom(threshold = 140) {
+  const thread = activityThreadEl();
+  if (!thread) return true;
+  return thread.scrollHeight - thread.scrollTop - thread.clientHeight <= threshold;
+}
+
+function shouldAutoScrollActivity(run) {
+  if (!run) return false;
+  if (presentationActive(run.run_id)) return true;
+  if (["RUNNING", "RETRYING", "PENDING"].includes(run.status)) return true;
+  return false;
+}
+
+function scrollActivityToBottom(behavior = "smooth") {
+  const thread = activityThreadEl();
+  if (!thread) return;
+  const top = thread.scrollHeight;
+  if (behavior === "auto") {
+    thread.scrollTop = top;
+  } else {
+    thread.scrollTo({ top, behavior });
+  }
+}
+
+function maybeScrollActivityToBottom(run, { force = false } = {}) {
+  if (workspaceView === "report" && run && !presentationActive(run.run_id)) return;
+  if (force || shouldAutoScrollActivity(run) || userNearActivityBottom()) {
+    requestAnimationFrame(() => {
+      scrollActivityToBottom(force ? "auto" : "smooth");
+    });
+  }
+}
+
+/** If plan finished but agent walkthrough never started, kick it (e.g. missed SSE). */
+function maybeKickStuckAgentSequence(run) {
+  if (!run?.run_id || handlePlanReadyBusy === run.run_id) return;
+  if (runPresentation.revealing || runPresentation.planLocked) return;
+  const feed = document.getElementById("main-chat-feed");
+  const hasPlan =
+    typedPlanKeys.has(planStreamKey(run)) ||
+    feed?.querySelector('[data-plan-announce="1"]');
+  if (!hasPlan) return;
+  const events = traceEventsForRun(run);
+  const lastPlanner = lastPlannerTraceIndex(events);
+  if (lastPlanner < 0 || events.length <= lastPlanner + 1) return;
+  if (runPresentation.eventCutoff === Infinity) return;
+  if (runPresentation.eventCutoff > lastPlanner) return;
+  if (runPresentation.runId !== run.run_id) {
+    runPresentation.runId = run.run_id;
+    runPresentation.eventCutoff = lastPlanner;
+  }
+  void scheduleAgentSequenceAfterPlan(run.run_id);
+}
+
+function presentationActive(runId) {
+  return (
+    runPresentation.runId === runId &&
+    (runPresentation.planLocked || runPresentation.revealing)
+  );
+}
+
+function agentLiveUiBlocked(runId, nodeName) {
+  if (!nodeName || nodeName === "planner") return false;
+  if (runPresentation.runId !== runId) return false;
+  if (runPresentation.planLocked) return true;
+  if (runPresentation.revealing) {
+    return runPresentation.liveNode !== nodeName;
+  }
+  return false;
+}
+
+function resetRunPresentation(runId) {
+  agentRevealGeneration += 1;
+  runPresentation.runId = runId;
+  runPresentation.planLocked = false;
+  runPresentation.eventCutoff = Infinity;
+  runPresentation.revealing = false;
+  runPresentation.liveNode = null;
+  runPresentation.forceRunningIdx = -1;
+  runPresentation.plannedQueue = [];
+  hideAgentSpotlight();
+}
+
+async function waitForNodeTraceOutcome(runId, nodeName, gen) {
+  while (gen === agentRevealGeneration) {
+    const run = await api(`/api/runs/${runId}`);
+    const ev = lastTraceEventForNode(run, nodeName);
+    if (ev && ["success", "ok", "error", "paused"].includes(ev.outcome)) return;
+    if (!["RUNNING", "RETRYING", "PENDING"].includes(run.status)) return;
+    await sleep(700);
+  }
+}
+
+async function advanceAgentReveal(runId) {
+  const gen = ++agentRevealGeneration;
+  runPresentation.revealing = true;
+  runPresentation.runId = runId;
+  setWorkspaceView("activity", { persist: false });
+
+  try {
+    let idleRounds = 0;
+    while (gen === agentRevealGeneration) {
+      const run = await api(`/api/runs/${runId}`);
+      setWorkspaceView("activity", { persist: false, status: run.status });
+      const events = traceEventsForRun(run);
+      const nextIdx = runPresentation.eventCutoff + 1;
+      if (nextIdx >= events.length) {
+        if (!["RUNNING", "RETRYING", "PENDING"].includes(run.status)) break;
+        idleRounds += 1;
+        if (idleRounds > 300) break;
+        await sleep(500);
+        continue;
+      }
+      idleRounds = 0;
+      const ev = events[nextIdx];
+      const firstForNode = isFirstTraceIndexForNode(events, nextIdx);
+      const pace = presentationPaceMs({
+        first: 6500,
+        retry: 2400,
+        done: firstForNode ? 2000 : 800,
+        handoff: 1100,
+      });
+
+      runPresentation.eventCutoff = nextIdx;
+      runPresentation.liveNode = ev.node_name;
+      runPresentation.forceRunningIdx = nextIdx;
+
+      showAgentSpotlight(
+        ev.node_name,
+        firstForNode ? "Working on this step…" : `Retry · attempt ${ev.attempt || 2}…`
+      );
+      renderAgentFeed(run);
+      renderRunPipelineRail(run);
+      ensureLiveAgentCard(ev.node_name);
+      maybeScrollActivityToBottom(run, { force: true });
+      await sleep(pace.work);
+      if (gen !== agentRevealGeneration) return;
+
+      const stillRunning =
+        ev.outcome === "running" ||
+        (run.current_node === ev.node_name &&
+          ["RUNNING", "RETRYING", "PENDING"].includes(run.status));
+
+      if (stillRunning) {
+        showAgentSpotlight(ev.node_name, "Still working…");
+        await waitForNodeTraceOutcome(runId, ev.node_name, gen);
+        if (gen !== agentRevealGeneration) return;
+        finishLiveAgentCard(ev.node_name);
+      }
+
+      runPresentation.forceRunningIdx = -1;
+      const runAfter = await api(`/api/runs/${runId}`);
+      renderAgentFeed(runAfter);
+      renderRunPipelineRail(runAfter);
+      maybeScrollActivityToBottom(runAfter, { force: true });
+      await sleep(pace.done);
+      await sleep(pace.handoff);
+      runPresentation.liveNode = null;
+    }
+  } finally {
+    hideAgentSpotlight();
+    if (gen === agentRevealGeneration) {
+      runPresentation.revealing = false;
+      runPresentation.liveNode = null;
+      runPresentation.forceRunningIdx = -1;
+      runPresentation.eventCutoff = Infinity;
+      const run = await api(`/api/runs/${runId}`);
+      const preferred =
+        workspaceViewPrefs.get(runId) || defaultWorkspaceView(run.status);
+      setWorkspaceView(preferred, { persist: false, status: run.status });
+      await selectRun(runId);
+    }
+  }
+}
+
 let activeTab = "answer";
 let lastStatus = null;
-let modalAutoOpenedFor = null;
+let hitlAutoOpenedFor = null;
 let currentReportText = "";
 let currentTopic = "";
 let pipelines = [];
-let currentPipelineId = "research_report";
+let currentPipelineId = "support_resolution";
 /** @type {Array<Record<string, any>>} */
 let historyRunsCache = [];
 /** @type {{ key: string, dir: "asc" | "desc" }} */
@@ -148,6 +505,255 @@ async function api(path, options = {}) {
 function newIdempotencyKey() {
   if (crypto.randomUUID) return crypto.randomUUID();
   return `idem-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function disconnectLiveStream() {
+  if (liveSource) {
+    try {
+      liveSource.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  liveSource = null;
+  liveRunId = "";
+}
+
+function stripThinkingMarkers(text) {
+  let t = String(text || "");
+  t = t.replace(/<<<\s*THINKING\s*>>>/gi, "").replace(/<<<\s*END_THINKING\s*>>>/gi, "");
+  // Once the model starts emitting the JSON plan, stop showing that in thinking.
+  const nlJson = t.search(/\n\s*\{\s*"/);
+  if (nlJson >= 0) t = t.slice(0, nlJson);
+  else if (/^\s*\{\s*"/.test(t)) {
+    const m = t.match(/"thinking"\s*:\s*"((?:\\.|[^"\\])*)/);
+    if (m) {
+      return m[1]
+        .replace(/\\n/g, "\n")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, "\\");
+    }
+    return "";
+  }
+  return t.trimStart();
+}
+
+function ensureLiveAgentCard(nodeName = "planner") {
+  const runId = liveRunId || selectedRunId;
+  if (agentLiveUiBlocked(runId, nodeName)) return null;
+  const feed = document.getElementById("main-chat-feed");
+  if (!feed) return null;
+  feed.classList.remove("hidden");
+  let card = feed.querySelector(`.chat-msg[data-node="${nodeName}"][data-live="1"]`);
+  if (card) return card;
+
+  const meta = AGENT_META[nodeName] || { icon: "•", label: nodeName };
+  const synthEv = { outcome: "running", attempt: 1 };
+  card = document.createElement("article");
+  card.className = "chat-msg running";
+  card.dataset.node = nodeName;
+  card.dataset.live = "1";
+  card.innerHTML = `
+    <div class="chat-msg-header">
+      <span class="chat-msg-avatar" aria-hidden="true">${esc(meta.icon || "•")}</span>
+      <span class="chat-msg-name">${esc(meta.label)} Agent</span>
+      <span class="chat-msg-status">Thinking…</span>
+    </div>
+    <p class="chat-msg-lead">${esc(agentLeadText(nodeName, synthEv, {}))}</p>
+    <details class="thought-toggle live" open data-live-thought="1">
+      <summary>
+        <span class="thought-pulse" aria-hidden="true"></span>
+        Thinking…
+      </summary>
+      <div class="thought-body" data-live-body="1"></div>
+    </details>
+  `;
+  const existing = feed.querySelector(`.chat-msg[data-node="${nodeName}"]:not([data-live="1"])`);
+  if (existing) {
+    existing.replaceWith(card);
+  } else {
+    feed.appendChild(card);
+  }
+  showAgentSpotlight(nodeName, "Thinking…");
+  maybeScrollActivityToBottom(null, { force: true });
+  return card;
+}
+
+/** @deprecated use ensureLiveAgentCard */
+function ensureLivePlannerCard(nodeName) {
+  return ensureLiveAgentCard(nodeName);
+}
+
+function appendLiveThinking(nodeName, piece) {
+  if (!piece) return;
+  const runId = liveRunId || selectedRunId;
+  if (agentLiveUiBlocked(runId, nodeName)) return;
+  const key = `${liveRunId}:${nodeName}`;
+  const prev = liveThinkingBuf.get(key) || "";
+  const next = prev + piece;
+  liveThinkingBuf.set(key, next);
+
+  const card = ensureLiveAgentCard(nodeName);
+  if (!card) return;
+  const body = card.querySelector("[data-live-body]");
+  if (!body) return;
+  const display = stripThinkingMarkers(next).trimStart();
+  // Avoid showing pure JSON fragments as "thinking".
+  if (/^\s*[{[]/.test(display) && !display.includes(" ")) {
+    return;
+  }
+  body.textContent = display;
+  const details = card.querySelector("details.thought-toggle");
+  if (details) details.open = true;
+  maybeScrollActivityToBottom(null, { force: true });
+}
+
+function finishLiveAgentCard(nodeName, { awaitingPlan = false, thinkingOnly = false } = {}) {
+  const card = document.querySelector(
+    `#main-chat-feed .chat-msg[data-node="${nodeName}"][data-live="1"]`
+  );
+  if (!card) return;
+  const status = card.querySelector(".chat-msg-status");
+  const details = card.querySelector("details.thought-toggle");
+  if (thinkingOnly) {
+    if (status) status.textContent = "Working…";
+    if (details) {
+      details.classList.remove("live");
+      details.open = false;
+      const summary = details.querySelector("summary");
+      if (summary) summary.innerHTML = "Thought process";
+    }
+    return;
+  }
+  if (status) status.textContent = awaitingPlan ? "Planning…" : "Done";
+  if (!awaitingPlan) {
+    card.classList.remove("running");
+    card.classList.add("success");
+  }
+  if (details) {
+    details.classList.remove("live");
+    if (!awaitingPlan) details.open = false;
+    const summary = details.querySelector("summary");
+    if (summary && !awaitingPlan) summary.innerHTML = "Thought process";
+  }
+  if (!awaitingPlan) {
+    card.removeAttribute("data-live");
+  }
+  if (!runPresentation.revealing || runPresentation.liveNode !== nodeName) {
+    hideAgentSpotlight();
+  }
+}
+
+function finishLiveThinking(nodeName) {
+  finishLiveAgentCard(nodeName, { awaitingPlan: nodeName === "planner" });
+}
+
+async function handlePlanReady(runId) {
+  if (handlePlanReadyBusy === runId) return;
+  handlePlanReadyBusy = runId;
+
+  const feed = document.getElementById("main-chat-feed");
+  feed?.classList.remove("hidden");
+  finishLiveAgentCard("planner");
+
+  runPresentation.runId = runId;
+  runPresentation.planLocked = true;
+  runPresentation.revealing = false;
+  runPresentation.liveNode = null;
+
+  try {
+    const run = await api(`/api/runs/${runId}`);
+    const events = traceEventsForRun(run);
+    const lastPlanner = lastPlannerTraceIndex(events);
+    runPresentation.eventCutoff = lastPlanner >= 0 ? lastPlanner : Math.max(0, events.length - 1);
+
+    renderAgentFeed(run);
+
+    let planEl = feed?.querySelector('[data-plan-announce="1"]');
+    if (!planEl) {
+      planEl = createPlanAnnounceElement(run);
+      if (planEl) feed.appendChild(planEl);
+    }
+    if (planEl && planEl.dataset.streaming === "1") {
+      await startPlanTypewriter(planEl);
+    } else if (planEl && planEl.dataset.streaming !== "1") {
+      typedPlanKeys.add(planStreamKey(run));
+    }
+
+    await sleep(650);
+    runPresentation.planLocked = false;
+    renderRunPipelineRail(run);
+    await advanceAgentReveal(runId);
+  } catch {
+    runPresentation.planLocked = false;
+    runPresentation.eventCutoff = Infinity;
+    runPresentation.revealing = false;
+    await selectRun(runId);
+  } finally {
+    if (handlePlanReadyBusy === runId) handlePlanReadyBusy = null;
+  }
+}
+
+function feedHasLiveOrStreamingPlan() {
+  const feed = document.getElementById("main-chat-feed");
+  if (!feed) return false;
+  if (feed.querySelector('.chat-msg[data-live="1"]')) return true;
+  if (feed.querySelector('[data-plan-announce="1"][data-streaming="1"]')) return true;
+  if (runPresentation.planLocked && selectedRunId === runPresentation.runId) return true;
+  if (runPresentation.revealing && selectedRunId === runPresentation.runId) return true;
+  return false;
+}
+
+function connectLiveStream(runId) {
+  if (!runId) return;
+  if (liveSource && liveRunId === runId) return;
+  disconnectLiveStream();
+  liveRunId = runId;
+  liveThinkingBuf.clear();
+  // EventSource sends cookies same-origin; auth session works.
+  const src = new EventSource(`/api/runs/${encodeURIComponent(runId)}/live`);
+  liveSource = src;
+  src.onmessage = (ev) => {
+    let data;
+    try {
+      data = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    const type = data.type;
+    const node = data.node || "planner";
+    if (type === "node_start") {
+      if (!agentLiveUiBlocked(runId, node)) ensureLiveAgentCard(node);
+    } else if (type === "token" && data.channel === "thinking") {
+      appendLiveThinking(node, data.text || "");
+    } else if (type === "node_done" && data.channel === "thinking") {
+      if (node === "planner") {
+        finishLiveAgentCard(node, { awaitingPlan: true });
+      } else {
+        finishLiveAgentCard(node, { thinkingOnly: true });
+      }
+    } else if (type === "node_done" && node !== "planner") {
+      finishLiveAgentCard(node);
+      if (!runPresentation.revealing || runPresentation.runId !== runId) {
+        void selectRun(runId);
+      }
+    } else if (type === "plan_ready") {
+      runPresentation.plannedQueue = (data.steps || [])
+        .map((s) => s.node)
+        .filter(Boolean);
+      void handlePlanReady(runId);
+    } else if (type === "run_status" && ["COMPLETED", "FAILED"].includes(data.status)) {
+      disconnectLiveStream();
+    } else if (type === "bye") {
+      disconnectLiveStream();
+    }
+  };
+  src.onerror = () => {
+    // Browser will retry; if run ended, close to avoid spam.
+    if (lastStatus && !["RUNNING", "RETRYING", "PENDING"].includes(lastStatus)) {
+      disconnectLiveStream();
+    }
+  };
 }
 
 function fmtTime(iso) {
@@ -234,7 +840,10 @@ async function refreshRuns() {
   historyRunsCache = data.runs || [];
   const list = document.getElementById("run-list");
   list.innerHTML = "";
-  for (const run of historyRunsCache) {
+  const singleWorkflow = UI_VISIBLE_WORKFLOWS.length === 1;
+  const runs = historyRunsCache.slice(0, 12);
+
+  for (const run of runs) {
     const li = document.createElement("li");
     if (run.run_id === selectedRunId) li.classList.add("active");
 
@@ -243,31 +852,31 @@ async function refreshRuns() {
     const status = historyStatusLabel(run.status, run.error);
     const stamp = Date.parse(run.updated_at || run.created_at || "") || 0;
     const ageMs = stamp ? Date.now() - stamp : Infinity;
-    // Stuck Working / Interrupted — click deletes instead of reopening a dead run.
-    // Live Working (recently updated, or currently selected) still opens normally.
     const isDeadWorking =
       status.text === "Interrupted" ||
       (["RUNNING", "RETRYING", "PENDING"].includes(run.status) &&
         (ageMs > 90_000 ||
           /restarted|Interrupted/i.test(String(run.error || ""))));
 
+    const metaParts = [when];
+    if (!singleWorkflow && run.graph_label) metaParts.push(run.graph_label);
+    const metaText = metaParts.filter(Boolean).join(" · ");
+
+    const statusHtml =
+      run.status === "COMPLETED"
+        ? ""
+        : `<span class="history-status ${status.cls}">${status.icon} ${esc(status.text)}</span>`;
+
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "history-item";
-    if (isDeadWorking) {
-      btn.title = "Stuck session — click to delete";
-    }
+    if (isDeadWorking) btn.title = "Stuck session — click to delete";
     btn.innerHTML = `
       <span class="history-main">
         <span class="history-title">${esc(title || "Untitled")}</span>
-        <span class="history-meta">${esc(when)}${when ? " · " : ""}${esc(
-      run.graph_label || "Research"
-    )}</span>
-        <span class="history-status ${status.cls}">
-          <span aria-hidden="true">${status.icon}</span> ${esc(status.text)}
-        </span>
+        <span class="history-meta">${esc(metaText)}${statusHtml ? " · " : ""}${statusHtml}</span>
       </span>
-      <span class="history-actions">
+      <span class="history-actions" aria-hidden="true">
         <span class="history-copy" title="Copy run id" role="button" tabindex="0">⧉</span>
         <span class="history-delete" title="Delete" role="button" tabindex="0">✕</span>
       </span>
@@ -508,10 +1117,10 @@ function formatStageDuration(ms) {
 function scrollToStage(stageId, stages) {
   const stage = stages.find((s) => s.id === stageId);
   if (!stage) return;
-  const steps = [...document.querySelectorAll(".agent-step[data-node]")];
+  const steps = [...document.querySelectorAll(".chat-msg[data-node], .agent-step[data-node]")];
   const target = steps.find((el) => stage.nodes.includes(el.dataset.node));
   if (!target) return;
-  target.open = true;
+  if ("open" in target) target.open = true;
   target.scrollIntoView({ behavior: "smooth", block: "center" });
   target.classList.add("flash");
   setTimeout(() => target.classList.remove("flash"), 1200);
@@ -520,6 +1129,13 @@ function scrollToStage(stageId, stages) {
 function renderSimpleProgress(run) {
   const el = document.getElementById("simple-progress");
   if (!el) return;
+  // Research uses the Plan board for clearer “planner vs agents” UX.
+  if (run.graph_name === "research_report") {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
   el.innerHTML = "";
   const stages = stagesFor(run);
   const events = run.trace || [];
@@ -571,7 +1187,260 @@ function renderSimpleProgress(run) {
   });
 }
 
+const PLAN_TYPE_TO_NODE = {
+  research: "researcher",
+  write: "writer",
+  critic: "critic",
+};
+
+function reasonForPlannedNode(state, nodeName) {
+  const plan = state.execution_plan || state.planner_output?.plan || [];
+  if (!Array.isArray(plan)) return AGENT_META[nodeName]?.role || "";
+  const step = plan.find(
+    (s) =>
+      s.node === nodeName ||
+      PLAN_TYPE_TO_NODE[String(s.type || "").toLowerCase()] === nodeName
+  );
+  if (step?.reason) return String(step.reason);
+  if (nodeName === "knowledge_lookup") return "Check uploaded docs first for anything useful";
+  if (nodeName === "source_guard") return "Keep only verified citation URLs";
+  if (nodeName === "deliver") return "Hand you the final answer";
+  if (nodeName === "human_approve") return "Ask you only if quality stays below threshold";
+  if (nodeName === "fixer") return "Recover if a previous agent fails";
+  return AGENT_META[nodeName]?.role || "";
+}
+
+function uniquePlanSteps(steps) {
+  const seen = new Set();
+  const out = [];
+  for (const step of steps) {
+    if (!step?.node || seen.has(step.node)) continue;
+    seen.add(step.node);
+    out.push(step);
+  }
+  return out;
+}
+
+function researchPlannerReady(run) {
+  if (run.graph_name !== "research_report") return true;
+  const state = run.state || {};
+  if (Array.isArray(state.plan_queue) && state.plan_queue.length) return true;
+  if (Array.isArray(state.execution_plan) && state.execution_plan.length) return true;
+  if (runPresentation.runId === run.run_id && runPresentation.plannedQueue.length) return true;
+  const events = traceEventsForRun(run);
+  const idx = lastPlannerTraceIndex(events);
+  if (idx < 0) return false;
+  const outcome = events[idx]?.outcome;
+  return outcome === "success" || outcome === "ok";
+}
+
+function expandLogicalPlanToNodes(logicalPlan, run) {
+  if (!Array.isArray(logicalPlan) || !logicalPlan.length) return [];
+  const expanded = [];
+  const seen = new Set();
+  for (const step of logicalPlan) {
+    const node =
+      step.node || PLAN_TYPE_TO_NODE[String(step.type || "").toLowerCase()];
+    if (!node || seen.has(node)) continue;
+    seen.add(node);
+    if (expanded.length && expanded[expanded.length - 1] === node) continue;
+    expanded.push(node);
+  }
+  const state = run?.state || {};
+  const rec = String(state.plan_recommendation || "").toLowerCase();
+  const cfg = state.workflow_config?.features || {};
+  const debate = !!cfg.debate_loop;
+  const agentic = rec === "agentic_path" || debate;
+  const factCheck = cfg.fact_check_critic !== false;
+  if (agentic && expanded.includes("writer")) {
+    if (factCheck && !expanded.includes("source_guard")) {
+      const wi = expanded.indexOf("writer");
+      expanded.splice(wi + 1, 0, "source_guard");
+    }
+    if (!expanded.includes("critic")) {
+      const di = expanded.indexOf("deliver");
+      if (di >= 0) expanded.splice(di, 0, "critic");
+      else expanded.push("critic");
+    }
+  }
+  if (!expanded.includes("deliver")) expanded.push("deliver");
+  return expanded;
+}
+
+function resolvedPlanQueue(run) {
+  const state = run.state || {};
+  const fromState = Array.isArray(state.plan_queue) ? state.plan_queue.filter(Boolean) : [];
+  if (fromState.length) return fromState;
+  if (runPresentation.runId === run.run_id && runPresentation.plannedQueue.length) {
+    return runPresentation.plannedQueue.filter(Boolean);
+  }
+  const logical = Array.isArray(state.execution_plan) ? state.execution_plan : [];
+  return expandLogicalPlanToNodes(logical, run);
+}
+
+function buildPlanBoardSteps(run) {
+  const state = run.state || {};
+  const isResearch = run.graph_name === "research_report";
+
+  if (isResearch) {
+    if (!researchPlannerReady(run)) return [];
+
+    const queue = resolvedPlanQueue(run);
+    if (!queue.length) return [];
+
+    const steps = uniquePlanSteps(
+      queue.map((node) => ({
+        node,
+        reason: reasonForPlannedNode(state, node),
+        fromPlanner: !["deliver", "human_approve"].includes(node),
+      }))
+    );
+
+    const hasCritic = queue.includes("critic");
+    if (hasCritic && !steps.some((s) => s.node === "human_approve")) {
+      const deliverIdx = steps.findIndex((s) => s.node === "deliver");
+      const hitl = {
+        node: "human_approve",
+        reason: "Ask you only if quality stays below threshold",
+        fromPlanner: false,
+        optional: true,
+      };
+      if (deliverIdx >= 0) steps.splice(deliverIdx, 0, hitl);
+      else steps.push(hitl);
+    }
+    return steps;
+  }
+
+  // Support: show triage first; after sentiment, show only the chosen specialist path.
+  if (run.graph_name === "support_resolution") {
+    return buildSupportPipelineSteps(run);
+  }
+
+  return (PIPELINE_NODES.support_resolution || []).map((node) => ({
+    node,
+    reason: AGENT_META[node]?.role || "",
+    fromPlanner: false,
+  }));
+}
+
+const SUPPORT_SPECIALISTS = new Set([
+  "fast_agent",
+  "faq_agent",
+  "technical_agent",
+  "billing_agent",
+  "account_agent",
+  "outage_agent",
+  "integration_agent",
+]);
+
+function resolveSupportSpecialistFromState(state) {
+  let chosen = String(state.recommended_agent || state.route_taken || "").trim();
+  if (chosen === "faq_agent" || chosen === "faq" || chosen === "fast") chosen = "fast_agent";
+  if (SUPPORT_SPECIALISTS.has(chosen) && chosen !== "faq_agent") return chosen;
+  const intent = String(state.intent || "").toLowerCase();
+  const complexity = String(state.complexity || "").toLowerCase();
+  if (complexity === "low" || intent === "faq" || intent === "general") return "fast_agent";
+  if (["billing", "payment", "refund", "invoice"].includes(intent)) return "billing_agent";
+  if (["outage", "status", "downtime"].includes(intent)) return "outage_agent";
+  if (["account", "password", "login", "access"].includes(intent)) return "account_agent";
+  if (["integration", "api", "webhook", "sdk"].includes(intent)) return "integration_agent";
+  if (["technical", "bug", "product"].includes(intent)) return "technical_agent";
+  return "";
+}
+
+function buildSupportPipelineSteps(run) {
+  const state = run.state || {};
+  const specialist = resolveSupportSpecialistFromState(state);
+  const sentimentDone = (run.trace || []).some(
+    (t) => t.node_name === "sentiment" && ["success", "ok"].includes(t.outcome)
+  );
+  const specialistRan = (run.trace || []).some(
+    (t) => SUPPORT_SPECIALISTS.has(t.node_name) && ["success", "ok", "running", "error"].includes(t.outcome)
+  );
+  const earlyEscalate =
+    run.current_node === "human_escalate" && !specialistRan;
+  const escalateFlag =
+    state.force_escalate === true || state.sentiment_output?.escalate === true;
+
+  if (!sentimentDone && !specialist) {
+    return ["knowledge_lookup", "frontline", "sentiment"].map((node) => ({
+      node,
+      reason: AGENT_META[node]?.role || "",
+      fromPlanner: false,
+      pendingPlan: true,
+    }));
+  }
+
+  const nodes = ["knowledge_lookup", "frontline", "sentiment"];
+  // Early escalate path: skip specialists in the strip (matches graph edges).
+  if (earlyEscalate || (escalateFlag && !specialistRan && sentimentDone)) {
+    nodes.push("human_escalate", "deliver");
+  } else if (specialist) {
+    nodes.push(specialist, "quality_critic");
+    if (run.status === "PAUSED" || run.current_node === "human_escalate") {
+      nodes.push("human_escalate");
+    }
+    nodes.push("deliver");
+  } else {
+    nodes.push("fast_agent", "quality_critic", "deliver");
+  }
+
+  return uniquePlanSteps(
+    nodes.map((node) => ({
+      node,
+      reason:
+        node === specialist
+          ? String(state.sentiment_output?.reason || AGENT_META[node]?.role || "")
+          : AGENT_META[node]?.role || "",
+      fromPlanner: SUPPORT_SPECIALISTS.has(node),
+      optional: node === "human_escalate",
+    }))
+  );
+}
+
+function planStepClass(run, step, index, steps) {
+  const events = (run.trace || []).filter((t) => t.node_name === step.node);
+  const hasError = events.some((t) => t.outcome === "error");
+  const completed = events.some((t) => t.outcome === "success" || t.outcome === "ok" || (!t.outcome && t.output_snapshot));
+  const touched = events.length > 0;
+  const isCurrent = run.current_node === step.node;
+  const currentIdx = steps.findIndex((s) => s.node === run.current_node);
+
+  if (run.status === "COMPLETED" && (touched || completed || (currentIdx >= 0 && index <= currentIdx))) {
+    return "done";
+  }
+  if (hasError && (isCurrent || run.status === "FAILED")) return "error";
+  if (run.status === "PAUSED" && isCurrent) return "paused";
+  if (["RUNNING", "RETRYING", "PENDING"].includes(run.status) && isCurrent) return "current";
+  if (touched && !isCurrent) return "done";
+  // Optional HITL never visited → keep todo (not error).
+  if (step.optional && run.status === "COMPLETED") return "done";
+  // Mark prior steps done when we've moved past them on the board.
+  if (currentIdx > index && ["RUNNING", "RETRYING", "PAUSED", "COMPLETED"].includes(run.status)) {
+    return "done";
+  }
+  return "todo";
+}
+
+function planStatusLabel(cls) {
+  if (cls === "done") return "Done";
+  if (cls === "current") return "Working";
+  if (cls === "paused") return "Your turn";
+  if (cls === "error") return "Failed";
+  return "Queued";
+}
+
+function renderPlanBoard(run) {
+  const board = document.getElementById("plan-board");
+  // Plan is announced in the main chat feed after the planner finishes.
+  if (board) {
+    board.classList.add("hidden");
+    return;
+  }
+}
+
 function renderGraphPath(run) {
+  renderPlanBoard(run);
   renderSimpleProgress(run);
 }
 
@@ -581,22 +1450,27 @@ function agentContribution(nodeName, ev, state) {
   switch (nodeName) {
     case "knowledge_lookup": {
       const hits = out.knowledge_hits || state.knowledge_hits || [];
+      const standing = out.knowledge_standing || state.knowledge_standing || [];
       const n = out.knowledge_doc_count ?? state.knowledge_doc_count ?? 0;
-      if (!hits.length) {
+      const ctx = String(out.knowledge_context || state.knowledge_context || "").trim();
+      if (standing.length && !hits.length) {
+        const names = standing.map((d) => d.filename || d.title).filter(Boolean).join(", ");
+        return {
+          kind: "text",
+          body: `Knowledge base: ${n} document(s). No lexical match to the ticket words — injected standing policy/tone guide(s): ${names}. Downstream agents should follow this tone.`,
+        };
+      }
+      if (!hits.length && !standing.length) {
         return {
           kind: "text",
           body: `Knowledge base: ${n} document(s). No strong match for this query — agents will still see a fallback note.`,
         };
       }
-      const items = hits
-        .map(
-          (h) =>
-            `<li><strong>${esc(h.filename)}</strong> (score ${esc(h.score)})<br /><span class="muted">${esc(
-              (h.content || "").slice(0, 220)
-            )}…</span></li>`
-        )
-        .join("");
-      return { kind: "html", body: `<p class="muted">${n} doc(s) indexed · top chunks:</p><ul class="sources">${items}</ul>` };
+      const preview = ctx.length > 480 ? `${ctx.slice(0, 480)}…` : ctx;
+      return {
+        kind: "text",
+        body: `Pulled ${hits.length || standing.length} knowledge chunk(s) for specialists.\n\n${preview}`,
+      };
     }
     case "planner": {
       const plan = out.execution_plan || state.execution_plan || out.plan || [];
@@ -731,14 +1605,26 @@ function agentContribution(nodeName, ev, state) {
         kind: "html",
         body: `<div class="critic-head">${badge}<span class="score">${esc(
           s.sentiment_label || ""
-        )} · urgency ${esc(s.urgency || state.urgency || "")}</span></div><p class="feedback">${esc(
+        )} · urgency ${esc(s.urgency || state.urgency || "")}${
+          s.complexity || state.complexity
+            ? ` · ${esc(s.complexity || state.complexity)}`
+            : ""
+        }${
+          s.recommended_agent || state.recommended_agent
+            ? ` · → ${esc(s.recommended_agent || state.recommended_agent)}`
+            : ""
+        }</span></div><p class="feedback">${esc(
           s.reason || ""
         )}</p>`,
       };
     }
     case "faq_agent":
+    case "fast_agent":
     case "technical_agent":
-    case "billing_agent": {
+    case "billing_agent":
+    case "account_agent":
+    case "outage_agent":
+    case "integration_agent": {
       const sp = out.specialist_output || state.specialist_output || {};
       const reply = sp.draft_reply || state.draft_reply || "";
       const action = sp.suggested_action || state.suggested_action || "";
@@ -777,13 +1663,40 @@ function friendlyStepError(raw) {
   if (/timed\s*out|timeout/i.test(msg)) {
     return "This step timed out waiting for the model. Retrying automatically…";
   }
+  if (/RESOURCE_EXHAUSTED|quota|exceeded your current quota/i.test(msg)) {
+    return "Gemini quota is exhausted. Set GROQ_API_KEY in .env and restart the server to switch providers.";
+  }
+  if (/GROQ_API_KEY is not set/i.test(msg)) {
+    return "GROQ_API_KEY is missing. Add it to .env and restart the server.";
+  }
+  if (/Groq API error/i.test(msg)) {
+    return "Groq rejected this request (check the API key / model). See the failed run error for details.";
+  }
   if (/Gemini|rate limit|429|503|unavailable/i.test(msg)) {
     return "The model hit a temporary error on this step. Retrying automatically…";
   }
   return "Something went wrong on this step. The run will retry when possible.";
 }
 
-function thinkingHtml(nodeName, ev, state) {
+function stepErrorHtml(ev) {
+  const raw = String(ev.error || "").trim();
+  if (!raw) return "";
+  const friendly = friendlyStepError(raw);
+  const hideDetail = friendly === raw;
+  return `
+    <div class="agent-error-block">
+      <p class="agent-error">${esc(friendly)}</p>
+      <details class="agent-error-details"${hideDetail ? ' data-only-raw="1"' : ""}>
+        <summary>Technical details</summary>
+        <pre class="agent-error-raw">${esc(raw)}</pre>
+      </details>
+    </div>`;
+}
+
+/** @type {Map<string, boolean>} user open/closed prefs for thought toggles */
+const thoughtOpenPrefs = new Map();
+
+function thinkingText(nodeName, ev, state) {
   const thoughts = state.agent_thoughts || {};
   const fromState = thoughts[nodeName] || state[`${nodeName}_thinking`] || "";
   const fromOut =
@@ -791,7 +1704,11 @@ function thinkingHtml(nodeName, ev, state) {
       (ev.output_snapshot[`${nodeName}_thinking`] ||
         (ev.output_snapshot.agent_thoughts || {})[nodeName])) ||
     "";
-  const text = (fromOut || fromState || "").trim();
+  return String(fromOut || fromState || "").trim();
+}
+
+function thinkingHtml(nodeName, ev, state) {
+  const text = thinkingText(nodeName, ev, state);
   if (ev.outcome === "running" && !text) {
     return `<p class="thinking-text muted">Working on this step…</p>`;
   }
@@ -799,26 +1716,326 @@ function thinkingHtml(nodeName, ev, state) {
   return `<p class="thinking-text">${esc(text)}</p>`;
 }
 
-function midResultHtml(contrib, nodeName) {
+function thoughtSummaryLabel(ev, isLive) {
+  if (isLive) return `Thinking…`;
+  if (ev.duration_ms != null && ev.duration_ms > 0) {
+    const secs = ev.duration_ms / 1000;
+    const label = secs < 10 ? secs.toFixed(1) : String(Math.round(secs));
+    return `Thought for ${label}s`;
+  }
+  return "Thought process";
+}
+
+function thoughtToggleHtml(nodeName, ev, state, prefKey, run) {
+  const text = thinkingText(nodeName, ev, state);
+  const isLive = ev.outcome === "running";
+  if (!text && !isLive) {
+    // Still show a closed placeholder so missing reasoning is noticeable.
+    if (["human_approve", "human_escalate", "deliver", "knowledge_lookup", "source_guard", "web_search"].includes(nodeName)) {
+      return "";
+    }
+    return `
+    <details class="thought-toggle thought-missing" data-thought-key="${esc(prefKey)}">
+      <summary>Thought process</summary>
+      <div class="thought-body muted">No reasoning text was stored for this agent. Check the result section below or retry the run.</div>
+    </details>`;
+  }
+  const body = text || "Working toward your request…";
+  const settled = isRunSettled(run);
+  const pref = thoughtOpenPrefs.get(prefKey);
+  let open;
+  if (isLive) {
+    open = true;
+  } else if (settled) {
+    open = pref === true;
+  } else {
+    open = pref === undefined ? true : pref === true;
+  }
+  return `
+    <details class="thought-toggle${isLive ? " live" : ""}" data-thought-key="${esc(prefKey)}"${
+      open ? " open" : ""
+    }>
+      <summary>
+        ${isLive ? `<span class="thought-pulse" aria-hidden="true"></span>` : ""}
+        ${esc(thoughtSummaryLabel(ev, isLive))}
+      </summary>
+      <div class="thought-body">${esc(body)}</div>
+    </details>`;
+}
+
+function agentLeadText(nodeName, ev, state, run) {
+  const meta = AGENT_META[nodeName] || { label: nodeName };
+  const running = ev.outcome === "running";
+  if (isRunSettled(run) && !running) {
+    if (nodeName === "sentiment") {
+      const agent = state.recommended_agent || state.sentiment_output?.recommended_agent || "";
+      const path = state.plan_recommendation || state.sentiment_output?.plan_recommendation || "";
+      const label = String(agent).replace(/_agent$/, "").replace(/_/g, " ") || "specialist";
+      return path
+        ? `Routed to ${label} · ${String(path).replace(/_/g, " ")}`
+        : `Routed to ${label}`;
+    }
+    if (nodeName === "deliver") return "Final answer delivered.";
+    if (nodeName === "planner") return "Plan ready.";
+    return `${meta.label} finished.`;
+  }
+  if (nodeName === "planner") {
+    return running
+      ? "Looking at your request and deciding which agents I need…"
+      : "I’ve decided how to handle your request. Here’s the plan:";
+  }
+  if (nodeName === "researcher") {
+    return running
+      ? `${meta.label} agent is researching your topic with tools…`
+      : `${meta.label} agent finished gathering findings.`;
+  }
+  if (nodeName === "writer") {
+    return running
+      ? `${meta.label} agent is drafting the report…`
+      : `${meta.label} agent finished the draft.`;
+  }
+  if (nodeName === "critic" || nodeName === "quality_critic") {
+    return running
+      ? `${meta.label} agent is scoring quality…`
+      : `${meta.label} agent finished the quality check.`;
+  }
+  if (nodeName === "deliver") {
+    return running ? "Packaging the final answer…" : "Final answer delivered.";
+  }
+  if (["human_approve", "human_escalate"].includes(nodeName)) {
+    return "Needs your review before continuing.";
+  }
+  if (running) {
+    return `${meta.label} agent is working on your request…`;
+  }
+  return `${meta.label} agent completed this step.`;
+}
+
+/** @type {Set<string>} plan cards that already finished typewriter */
+const typedPlanKeys = new Set();
+
+function planStreamKey(run) {
+  const state = run.state || {};
+  const narrative = String(state.plan_reasoning || state.planner_output?.reasoning || "").trim();
+  return [
+    run.run_id,
+    state.plan_recommendation || "",
+    state.estimated_tokens ?? "",
+    narrative.slice(0, 120),
+  ].join("|");
+}
+
+function typeTextInto(el, fullText, { cps = 42, signal } = {}) {
+  return new Promise((resolve) => {
+    if (!el) {
+      resolve();
+      return;
+    }
+    const text = String(fullText || "");
+    if (!text) {
+      el.textContent = "";
+      resolve();
+      return;
+    }
+    // Prefer reduced motion / already-shown: snap.
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      el.textContent = text;
+      resolve();
+      return;
+    }
+    el.classList.add("typing");
+    el.textContent = "";
+    let i = 0;
+    const tickMs = Math.max(12, Math.round(1000 / cps));
+    const timer = setInterval(() => {
+      if (signal?.aborted) {
+        clearInterval(timer);
+        el.classList.remove("typing");
+        el.textContent = text;
+        resolve();
+        return;
+      }
+      i += 1;
+      el.textContent = text.slice(0, i);
+      if (i >= text.length) {
+        clearInterval(timer);
+        el.classList.remove("typing");
+        resolve();
+      }
+    }, tickMs);
+  });
+}
+
+function buildPlanAnnounceParts(run) {
+  const state = run.state || {};
+  const steps = uniquePlanSteps(buildPlanBoardSteps(run).filter((s) => s.node !== "planner"));
+  if (!steps.length) return null;
+  const rec = String(state.plan_recommendation || "").toLowerCase();
+  const pathLabel =
+    rec === "fast_path" ? "fast path" : rec === "agentic_path" ? "agentic path" : "plan";
+  const narrative = String(state.plan_reasoning || state.planner_output?.reasoning || "").trim();
+  const est = state.estimated_tokens;
+  const topic = String(state.topic || "").trim();
+
+  const introBits = [
+    topic ? `For “${topic}”` : "For your request",
+    `I’ll use an ${pathLabel}`,
+    est != null ? `(~${est} tokens estimated)` : "",
+  ].filter(Boolean);
+  const intro = `${introBits[0]}, ${introBits.slice(1).join(" ").replace(/\s+/g, " ").trim()}.`;
+
+  const body =
+    narrative ||
+    "I’ll research first, draft the report, verify sources, then quality-check before delivering.";
+
+  const core = steps.filter((s) => !["human_approve", "deliver"].includes(s.node));
+  return { intro, body, core };
+}
+
+function createPlanAnnounceElement(run, { instant = false } = {}) {
+  const parts = buildPlanAnnounceParts(run);
+  if (!parts) return null;
+  const { intro, body, core } = parts;
+  const key = planStreamKey(run);
+  const done = instant || typedPlanKeys.has(key);
+
+  const wrap = document.createElement("div");
+  wrap.className = "chat-msg plan-announce";
+  wrap.dataset.planAnnounce = "1";
+  wrap.dataset.planKey = key;
+  if (!done) wrap.dataset.streaming = "1";
+
+  const items = core
+    .map((s, idx) => {
+      const meta = AGENT_META[s.node] || { label: s.node, icon: "•" };
+      const line = `${meta.label} — ${s.reason || meta.role || ""}`;
+      return `<li class="plan-step-line${done ? "" : " plan-step-pending"}" data-step-order="${idx + 1}" data-full="${esc(line)}"><strong class="plan-agent-name">${esc(meta.label)}</strong> — ${esc(s.reason || meta.role || "")}</li>`;
+    })
+    .join("");
+
+  wrap.innerHTML = `
+    <div class="chat-msg-header">
+      <span class="chat-msg-avatar" aria-hidden="true">🗺️</span>
+      <span class="chat-msg-name">Plan</span>
+    </div>
+    <p class="chat-msg-lead" data-stream="intro">${done ? esc(intro) : ""}</p>
+    <p class="chat-plan-prose" data-stream="body">${done ? esc(body) : ""}</p>
+    <div class="chat-plan-tail${done ? "" : " hidden"}" data-stream="tail">
+      <p class="chat-plan-next muted">Agents I’ll run next:</p>
+      <ol class="chat-plan-list">${items}</ol>
+    </div>
+  `;
+
+  wrap._planStream = { intro, body, key, done };
+  return wrap;
+}
+
+async function startPlanTypewriter(wrap) {
+  if (!wrap || !wrap._planStream || wrap._planStream.done) return;
+  const { intro, body, key } = wrap._planStream;
+  const controller = new AbortController();
+  wrap._planAbort = controller;
+
+  const introEl = wrap.querySelector('[data-stream="intro"]');
+  const bodyEl = wrap.querySelector('[data-stream="body"]');
+  const tailEl = wrap.querySelector('[data-stream="tail"]');
+
+  await typeTextInto(introEl, intro, { cps: 30, signal: controller.signal });
+  if (controller.signal.aborted) return;
+  maybeScrollActivityToBottom(null, { force: true });
+  await sleep(400);
+  await typeTextInto(bodyEl, body, { cps: 24, signal: controller.signal });
+  if (controller.signal.aborted) return;
+  await sleep(550);
+
+  if (tailEl) {
+    tailEl.classList.remove("hidden");
+    tailEl.classList.add("plan-tail-in");
+  }
+  await sleep(380);
+
+  const lines = tailEl ? [...tailEl.querySelectorAll(".chat-plan-list li.plan-step-pending")] : [];
+  for (const li of lines) {
+    if (controller.signal.aborted) return;
+    li.classList.remove("plan-step-pending");
+    li.classList.add("plan-step-in");
+    const full = li.getAttribute("data-full") || "";
+    li.textContent = "";
+    await typeTextInto(li, full, {
+      cps: 36,
+      signal: controller.signal,
+    });
+    await new Promise((r) => setTimeout(r, 380));
+  }
+
+  await sleep(600);
+  wrap.dataset.streaming = "0";
+  wrap._planStream.done = true;
+  typedPlanKeys.add(key);
+
+  if (selectedRunId) {
+    api(`/api/runs/${selectedRunId}`)
+      .then((run) => renderRunPipelineRail(run))
+      .catch(() => {});
+  }
+
+  if (!handlePlanReadyBusy && selectedRunId && !runPresentation.revealing) {
+    void scheduleAgentSequenceAfterPlan(selectedRunId);
+  }
+}
+
+function planAnnounceHtml(run) {
+  // Kept for any legacy callers; prefer createPlanAnnounceElement.
+  const el = createPlanAnnounceElement(run, { instant: true });
+  return el ? el.outerHTML : "";
+}
+
+function statusClassForOutcome(outcome) {
+  if (outcome === "running") return "running";
+  if (outcome === "error") return "error";
+  if (outcome === "paused") return "paused";
+  if (outcome === "success" || outcome === "ok") return "success";
+  return "";
+}
+
+function statusLabelForOutcome(ev) {
+  const attemptNum = Number(ev.attempt) || 1;
+  if (ev.outcome === "error") {
+    return /timed\s*out|timeout/i.test(String(ev.error || "")) ? "Timed out" : "Failed";
+  }
+  if (ev.outcome === "paused") return "Your turn";
+  if (ev.outcome === "running") {
+    return attemptNum > 1 ? `Working… (${attemptNum})` : "Working…";
+  }
+  return "Done";
+}
+
+function midResultHtml(contrib, nodeName, run, ev) {
   if (!contrib || !contrib.body) return "";
   let bodyHtml = "";
   if (contrib.kind === "markdown") bodyHtml = `<div class="report">${mdToHtml(contrib.body)}</div>`;
   else if (contrib.kind === "html") bodyHtml = contrib.body;
   else bodyHtml = `<p>${esc(contrib.body)}</p>`;
   const label =
-    nodeName === "deliver" ? "Final result" : "Mid result (passed to next agent)";
-  // Collapsed by default — user toggles open if they want the artifact.
+    nodeName === "deliver" ? "Final result" : "Result (passed to next agent)";
+  const settled = isRunSettled(run);
+  const running = ev?.outcome === "running";
+  const open = running || nodeName === "deliver" || !settled;
   return `
-    <details class="mid-result">
+    <details class="mid-result"${open ? " open" : ""}>
       <summary>${esc(label)}</summary>
       <div class="mid-result-body">${bodyHtml}</div>
     </details>`;
 }
 
 function handoffHtml(fromNode, toNode) {
-  const to = AGENT_META[toNode] || { label: toNode || "next" };
-  const from = AGENT_META[fromNode] || { label: fromNode || "agent" };
-  return `<div class="handoff"><span>Passing from ${esc(from.label)} → ${esc(to.label)}</span></div>`;
+  const to = AGENT_META[toNode] || { label: toNode || "next", icon: "→" };
+  const from = AGENT_META[fromNode] || { label: fromNode || "agent", icon: "•" };
+  return `<div class="handoff" role="separator">
+    <span class="handoff-line" aria-hidden="true"></span>
+    <span class="handoff-label">${esc(from.icon)} ${esc(from.label)} <span class="handoff-arrow">→</span> ${esc(to.icon)} ${esc(to.label)}</span>
+    <span class="handoff-line" aria-hidden="true"></span>
+  </div>`;
 }
 
 function retryHandoffHtml(nodeName, nextAttempt) {
@@ -826,37 +2043,36 @@ function retryHandoffHtml(nodeName, nextAttempt) {
   return `<div class="handoff handoff-retry"><span>Retrying ${esc(meta.label)} · attempt ${esc(nextAttempt)}</span></div>`;
 }
 
-function inlineHitlHtml(run) {
-  const state = run.state || {};
-  const score = state.score ?? (state.critic_output || {}).score;
-  const feedback = state.feedback || (state.critic_output || {}).feedback || "";
-  const scoreBit = score != null ? `Critic score: <strong>${esc(score)}/10</strong> (below threshold). ` : "";
+function hitlAutoOpenKey(run) {
+  const s = run.state || {};
+  return `${run.run_id}:${s.human_revision_count || 0}:${s.pending_human_revision ? 1 : 0}`;
+}
+
+function chatHitlPromptHtml() {
   return `
-    <div class="chat-hitl" data-inline-hitl="1">
-      <p class="chat-hitl-title">Your review needed</p>
-      <p class="muted">${scoreBit}Automatic revisions ran out — decide here or use the buttons below.</p>
-      ${feedback ? `<p class="feedback">${esc(feedback)}</p>` : ""}
-      <details class="mid-result" open>
-        <summary>Draft to review</summary>
-        <div class="mid-result-body report">${mdToHtml(
-          state.report || state.draft_reply || ""
-        )}</div>
-      </details>
-      <textarea class="chat-hitl-comment" id="chat-hitl-comment" placeholder="Required for Request revision…"></textarea>
-      <div class="row modal-actions">
-        <button type="button" class="ok" data-chat-hitl="approve">Approve &amp; deliver</button>
-        <button type="button" class="revise" data-chat-hitl="revise">Request revision</button>
-        <button type="button" class="danger" data-chat-hitl="reject">Reject</button>
-      </div>
+    <div class="chat-hitl-prompt">
+      <p class="muted">Waiting for your decision — the review popup has the draft and actions.</p>
+      <button type="button" class="ghost chat-hitl-open" data-open-hitl type="button">Open review</button>
     </div>`;
 }
 
 function userBubbleHtml(run) {
   const state = run.state || {};
   const isSupport = run.graph_name === "support_resolution";
-  const text = isSupport
-    ? `${state.subject || ""}\n\n${state.message || ""}`.trim()
-    : state.topic || "";
+  let text = state.topic || "";
+  if (isSupport) {
+    const message = String(state.message || "").trim();
+    const subject = String(state.subject || "").trim();
+    if (message) {
+      const norm = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
+      text =
+        subject && norm(subject) !== norm(message) && !norm(message).startsWith(norm(subject))
+          ? `${subject}\n\n${message}`
+          : message;
+    } else {
+      text = subject;
+    }
+  }
   if (!text) return "";
   return `
     <div class="user-bubble">
@@ -867,199 +2083,215 @@ function userBubbleHtml(run) {
 function renderUserPrompt(run) {
   const el = document.getElementById("user-prompt");
   if (!el) return;
+  // Title bar already shows topic/subject — skip the extra bubble during an open run.
+  if (selectedRunId) {
+    el.innerHTML = "";
+    return;
+  }
   el.innerHTML = userBubbleHtml(run);
 }
 
-function renderAgentFeed(run) {
-  const el = document.getElementById("agent-chat") || document.getElementById("agent-feed");
-  if (!el) return;
-
-  // Keep expand/scroll state across poll re-renders so users can read thinking & mid-results.
-  const prevOpen = new Set(
-    [...el.querySelectorAll("details.agent-step[open]")].map((d) => d.dataset.node)
-  );
-  const prevMidOpen = new Set(
-    [...el.querySelectorAll("details.agent-step details.mid-result[open]")].map(
-      (d) => d.closest("details.agent-step")?.dataset.node
-    )
-  );
-  const prevScroll = el.scrollTop;
-
-  el.innerHTML = "";
+function appendChatMessage(el, run, ev, idx, events) {
   const state = run.state || {};
-  const SYSTEM_TRACE_NODES = new Set(["workflow_config", "circuit_breaker"]);
-  const events = (run.trace || []).filter((ev) => !SYSTEM_TRACE_NODES.has(ev.node_name));
-  const nodeOrder = PIPELINE_NODES[run.graph_name] || [];
+  const nodeName = ev.node_name;
+  const meta = AGENT_META[nodeName] || { icon: "?", label: nodeName, role: "" };
+  const prefKey = `${run.run_id}:${nodeName}:${ev.attempt || 1}:${idx}`;
+  const attemptNum = Number(ev.attempt) || 1;
+  const isToolish = ["web_search", "knowledge_lookup", "source_guard", "deliver"].includes(nodeName);
 
-  if (!events.length && !["RUNNING", "RETRYING", "PENDING"].includes(run.status)) {
-    el.innerHTML = `<p class="muted chat-empty">Waiting for the first agent to start…</p>`;
-    return;
-  }
-  if (!events.length) {
-    el.innerHTML = `
-      <div class="agent-card running">
-        <div class="agent-avatar">…</div>
-        <div class="agent-body">
-          <div class="agent-top">
-            <span class="agent-name">Starting</span>
-            <span class="agent-status running">thinking</span>
-          </div>
-          <div class="thinking-block live">
-            <div class="thinking-label"><span class="thinking-pulse"></span> Thinking</div>
-            <p class="thinking-text">Agents are spinning up…</p>
-          </div>
-        </div>
-      </div>`;
-    return;
-  }
+  const cardTitle =
+    ["You", "Deliver"].includes(meta.label) || /\bAgent\b/i.test(meta.label)
+      ? meta.label
+      : `${meta.label} Agent`;
 
-  events.forEach((ev, idx) => {
-    const meta = AGENT_META[ev.node_name] || { icon: "?", label: ev.node_name, role: "" };
-    const details = document.createElement("details");
-    details.className = `agent-step ${ev.outcome}`;
-    details.dataset.node = ev.node_name;
-    details.dataset.attempt = String(ev.attempt || 1);
-    const prefKey = `${run.run_id}:${ev.node_name}:${ev.attempt || 1}:${idx}`;
-    const userPref = agentCardOpenPrefs.get(prefKey);
-    // Prefer user toggle, then prior open state, then live/paused/error only.
-    // Completed runs stay collapsed so the report stays the focus.
-    details.open =
-      userPref != null
-        ? userPref
-        : prevOpen.has(ev.node_name) ||
-          ev.outcome === "running" ||
-          ev.outcome === "paused" ||
-          ev.outcome === "error";
+  const thinkToggle =
+    isToolish || ev.outcome === "paused"
+      ? ""
+      : thoughtToggleHtml(nodeName, ev, state, prefKey, run);
 
-    const durationText =
-      ev.duration_ms != null
-        ? ev.duration_ms < 1000
-          ? `${Math.round(ev.duration_ms)} ms`
-          : `${(ev.duration_ms / 1000).toFixed(1)}s`
-        : "—";
-    const attemptNum = Number(ev.attempt) || 1;
-    const statusText =
-      ev.outcome === "error"
-        ? /timed\s*out|timeout/i.test(String(ev.error || ""))
-          ? "Timed out"
-          : "Failed"
-        : ev.outcome === "paused"
-        ? "Waiting for you"
-        : ev.outcome === "running"
-        ? attemptNum > 1
-          ? `Retrying… (${attemptNum})`
-          : "Thinking…"
-        : "Completed";
-    const toolText = AGENT_TOOLS[ev.node_name] || meta.role || "None";
-
-    const isToolish = ["web_search", "knowledge_lookup", "source_guard", "deliver"].includes(
-      ev.node_name
+  const contrib = agentContribution(nodeName, ev, state);
+  const showMid =
+    ev.outcome !== "running" &&
+    ev.outcome !== "error" &&
+    contrib.body &&
+    !["human_approve", "human_escalate", "planner"].includes(nodeName);
+  let midHtml = showMid ? midResultHtml(contrib, nodeName, run, ev) : "";
+  if (nodeName === "deliver" && contrib.body && ev.outcome !== "error") {
+    midHtml = midResultHtml(
+      { kind: contrib.kind === "markdown" ? "markdown" : "text", body: contrib.body },
+      "deliver",
+      run,
+      ev
     );
-    const think =
-      isToolish || ev.outcome === "paused" ? "" : thinkingHtml(ev.node_name, ev, state);
+  }
 
-    const contrib = agentContribution(ev.node_name, ev, state);
-    // Failed/timeout attempts are retries — don't imply a handoff to the next agent.
-    const showMid =
-      ev.outcome !== "running" &&
-      ev.outcome !== "error" &&
-      contrib.body &&
-      !["human_approve", "human_escalate"].includes(ev.node_name);
-    let midHtml = showMid ? midResultHtml(contrib, ev.node_name) : "";
-    if (ev.node_name === "deliver" && contrib.body && ev.outcome !== "error") {
-      midHtml = midResultHtml(
-        { kind: contrib.kind === "markdown" ? "markdown" : "text", body: contrib.body },
-        "deliver"
-      );
+  // For completed planner, path + estimate sit under the natural-language plan card.
+  let plannerResult = "";
+  if (nodeName === "planner" && ev.outcome !== "running" && ev.outcome !== "error") {
+    const rec = state.plan_recommendation || "";
+    const est = state.estimated_tokens;
+    plannerResult = `<div class="chat-msg-result"><strong>${esc(
+      rec || "Plan ready"
+    )}</strong>${est != null ? ` · est. ${esc(est)} tokens` : ""}</div>`;
+  }
+
+  let hitl = "";
+  if (
+    ev.outcome === "paused" &&
+    ["human_approve", "human_escalate"].includes(nodeName) &&
+    run.status === "PAUSED" &&
+    !presentationActive(run.run_id)
+  ) {
+    hitl = chatHitlPromptHtml();
+  }
+
+  const errHtml = ev.error ? stepErrorHtml(ev) : "";
+
+  const msg = document.createElement("article");
+  msg.className = `chat-msg ${statusClassForOutcome(ev.outcome)}`.trim();
+  msg.dataset.node = nodeName;
+  msg.dataset.attempt = String(ev.attempt || 1);
+  msg.innerHTML = `
+    <div class="chat-msg-header">
+      <span class="chat-msg-avatar" aria-hidden="true">${esc(meta.icon || "•")}</span>
+      <span class="chat-msg-name">${esc(cardTitle)}${
+        attemptNum > 1 ? ` · attempt ${attemptNum}` : ""
+      }</span>
+      <span class="chat-msg-status">${esc(statusLabelForOutcome(ev))}</span>
+    </div>
+    ${
+      meta.role && !isToolish
+        ? `<span class="chat-msg-role">${esc(meta.role)}</span>`
+        : ""
     }
+    <p class="chat-msg-lead">${esc(agentLeadText(nodeName, ev, state, run))}</p>
+    ${thinkToggle}
+    ${plannerResult}
+    ${errHtml}
+    ${midHtml}
+    ${hitl}
+  `;
 
-    let hitl = "";
-    if (
-      ev.outcome === "paused" &&
-      ["human_approve", "human_escalate"].includes(ev.node_name) &&
-      run.status === "PAUSED"
-    ) {
-      hitl = inlineHitlHtml(run);
-    }
-
-    const errHtml = ev.error
-      ? `<p class="agent-error">${esc(friendlyStepError(ev.error))}</p>`
-      : "";
-    const thinkBlock = think || "";
-
-    const bodyInner = `
-      ${errHtml}
-      ${thinkBlock}
-      ${midHtml}
-      ${hitl}
-    `;
-
-    const cardTitle =
-      ["You", "Deliver"].includes(meta.label) || /\bAgent\b/i.test(meta.label)
-        ? meta.label
-        : `${meta.label} Agent`;
-    const attemptLabel = attemptNum > 1 ? ` · attempt ${attemptNum}` : "";
-
-    details.innerHTML = `
-      <summary class="agent-summary">
-        <span class="agent-card-icon" aria-hidden="true">${esc(meta.icon)}</span>
-        <span class="agent-card-info">
-          <span class="agent-card-title">${esc(cardTitle)}${esc(attemptLabel)}</span>
-          <span class="agent-card-meta">
-            <span><b>Status:</b> ${esc(statusText)}</span>
-            <span><b>Duration:</b> ${esc(durationText)}</span>
-            <span><b>Tools:</b> ${esc(toolText)}</span>
-          </span>
-          <span class="agent-view-reasoning">
-            <span class="agent-caret" aria-hidden="true">▾</span>
-            ${thinkBlock ? "View reasoning" : "View result"}
-          </span>
-        </span>
-        <button class="agent-copy" type="button" title="Copy agent output" aria-label="Copy ${esc(
-          meta.label
-        )} output">⧉</button>
-      </summary>
-      <div class="agent-step-body">${bodyInner}</div>
-    `;
-
-    // Restore mid-result only if the user had it open; keep collapsed by default.
-    if (prevMidOpen.has(ev.node_name)) {
-      details.querySelectorAll("details.mid-result").forEach((m) => {
-        m.open = true;
-      });
-    }
-
-    details.addEventListener("toggle", () => {
-      agentCardOpenPrefs.set(prefKey, details.open);
-      if (details.open) {
-        // Surface reasoning when expanding a card; mid-results stay user-toggled.
-        details.querySelectorAll("details.thinking-block").forEach((m) => {
-          m.open = true;
-        });
-        details.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      }
+  msg.querySelectorAll("details.thought-toggle").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      const key = d.dataset.thoughtKey;
+      if (key) thoughtOpenPrefs.set(key, d.open);
     });
-
-    el.appendChild(details);
-
-    if (idx < events.length - 1) {
-      const nextEv = events[idx + 1];
-      if (nextEv.node_name === ev.node_name) {
-        el.insertAdjacentHTML(
-          "beforeend",
-          retryHandoffHtml(ev.node_name, nextEv.attempt || attemptNum + 1)
-        );
-      } else {
-        el.insertAdjacentHTML("beforeend", handoffHtml(ev.node_name, nextEv.node_name));
-      }
-    } else if (ev.outcome === "success" && run.status === "RUNNING") {
-      const pos = nodeOrder.indexOf(ev.node_name);
-      const guess = pos >= 0 ? nodeOrder[pos + 1] : null;
-      if (guess) el.insertAdjacentHTML("beforeend", handoffHtml(ev.node_name, guess));
-    }
   });
 
-  el.scrollTop = prevScroll;
+  el.appendChild(msg);
+
+  // After planner completes, announce the cast once (ChatGPT-style typewriter).
+  if (
+    nodeName === "planner" &&
+    ev.outcome !== "running" &&
+    ev.outcome !== "error" &&
+    (idx === events.length - 1 || events[idx + 1]?.node_name !== "planner")
+  ) {
+    const existing = el._preservedPlanAnnounce;
+    if (existing) {
+      el.appendChild(existing);
+      el._preservedPlanAnnounce = null;
+    } else {
+      const planEl = createPlanAnnounceElement(run);
+      if (planEl) {
+        el.appendChild(planEl);
+        if (!planEl._planStream?.done) {
+          startPlanTypewriter(planEl);
+        }
+      }
+    }
+  }
+
+  if (idx < events.length - 1 && !shouldHideHandoffs()) {
+    const nextEv = events[idx + 1];
+    if (nextEv.node_name === nodeName) {
+      el.insertAdjacentHTML(
+        "beforeend",
+        retryHandoffHtml(nodeName, nextEv.attempt || attemptNum + 1)
+      );
+    } else if (nodeName !== "planner") {
+      el.insertAdjacentHTML("beforeend", handoffHtml(nodeName, nextEv.node_name));
+    }
+  }
+}
+
+function renderAgentFeed(run) {
+  const el = document.getElementById("main-chat-feed");
+  const rail = document.getElementById("agent-chat");
+  if (rail) rail.innerHTML = "";
+  if (!el) return;
+
+  const hideForReport =
+    run.status === "COMPLETED" &&
+    workspaceView === "report" &&
+    !presentationActive(run.run_id);
+  if (hideForReport) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  // Keep an in-progress / finished plan card across poll rebuilds so typing doesn't restart.
+  const planKey = planStreamKey(run);
+  const existingPlan = el.querySelector("[data-plan-announce='1'], [data-plan-announce]");
+  let preservedPlan = null;
+  if (
+    existingPlan &&
+    (existingPlan.dataset.streaming === "1" ||
+      typedPlanKeys.has(existingPlan.dataset.planKey || planKey) ||
+      typedPlanKeys.has(planKey))
+  ) {
+    preservedPlan = existingPlan;
+    preservedPlan.remove();
+  }
+
+  const prevScroll = activityThreadEl()?.scrollTop ?? 0;
+  el.innerHTML = "";
+  el.classList.remove("hidden");
+  el._preservedPlanAnnounce = preservedPlan;
+
+  const events = visibleTraceEvents(run);
+
+  if (!events.length && ["RUNNING", "RETRYING", "PENDING"].includes(run.status)) {
+    let synthNode = run.current_node || "planner";
+    if (runPresentation.planLocked && runPresentation.runId === run.run_id) {
+      synthNode = "planner";
+    } else if (runPresentation.revealing && runPresentation.runId === run.run_id) {
+      synthNode = runPresentation.liveNode || synthNode;
+    }
+    const synth = {
+      node_name: synthNode,
+      outcome: "running",
+      attempt: 1,
+      duration_ms: null,
+    };
+    appendChatMessage(el, run, synth, 0, [synth]);
+    el._preservedPlanAnnounce = null;
+    maybeScrollActivityToBottom(run, { force: true });
+    return;
+  }
+
+  if (!events.length) {
+    el.innerHTML = `<p class="muted chat-empty">Waiting for the first agent to start…</p>`;
+    el._preservedPlanAnnounce = null;
+    return;
+  }
+
+  events.forEach((ev, idx) =>
+    appendChatMessage(el, run, traceEventForDisplay(run, ev, idx), idx, events)
+  );
+  // If planner already finished but we didn't re-attach (edge case), drop preserve.
+  if (el._preservedPlanAnnounce) {
+    el.appendChild(el._preservedPlanAnnounce);
+    el._preservedPlanAnnounce = null;
+  }
+  if (shouldAutoScrollActivity(run)) {
+    maybeScrollActivityToBottom(run, { force: true });
+  } else {
+    const thread = activityThreadEl();
+    if (thread) thread.scrollTop = prevScroll;
+  }
 }
 
 function renderReport(run) {
@@ -1068,6 +2300,12 @@ function renderReport(run) {
   const state = run.state || {};
   const dlBtn = document.getElementById("download-md-btn");
   const printBtn = document.getElementById("print-btn");
+
+  if (presentationActive(run.run_id)) {
+    section?.classList.add("hidden");
+    return;
+  }
+
   // Only surface the standalone answer card once the run is delivered;
   // mid-run drafts live inside the chat bubbles.
   const report =
@@ -1126,12 +2364,19 @@ function openHitlModal() {
   const modal = document.getElementById("hitl-modal");
   modal.classList.remove("hidden");
   document.body.classList.add("modal-open");
+  document.getElementById("paused-banner")?.classList.add("hidden");
+  requestAnimationFrame(() => {
+    modal.querySelector(".modal-card")?.focus({ preventScroll: true });
+  });
 }
 
 function closeHitlModal() {
   const modal = document.getElementById("hitl-modal");
   modal.classList.add("hidden");
   document.body.classList.remove("modal-open");
+  if (lastStatus === "PAUSED") {
+    document.getElementById("paused-banner")?.classList.remove("hidden");
+  }
 }
 
 function renderHitl(run) {
@@ -1143,26 +2388,41 @@ function renderHitl(run) {
   deliveredBanner.classList.add("hidden");
   pausedBanner.classList.add("hidden");
 
-  // Final answer section is enough — skip the redundant "Ready" banner.
-  if (run.status === "COMPLETED" && (state.final_report || state.final_reply || state.report || state.delivered)) {
+  const hasFinal =
+    state.final_report || state.final_reply || state.report || state.delivered;
+
+  if (run.status === "COMPLETED" && hasFinal) {
     if (lastStatus !== "COMPLETED") {
+      workspaceViewPrefs.delete(run.run_id);
+    }
+    if (workspaceView === "activity") {
+      deliveredBanner.classList.remove("hidden");
+      const isSupport = run.graph_name === "support_resolution";
+      deliveredBanner.querySelector("strong").textContent = "Ready";
+      deliveredBanner.querySelector("p").textContent = isSupport
+        ? "Support reply delivered — open Report to read the final answer."
+        : "Report delivered — open Report to read the final answer.";
+      document.getElementById("view-final-btn").textContent = isSupport
+        ? "View final reply"
+        : "View final report";
+    } else {
       switchTab("answer");
-      if (state.source === "zendesk") {
-        refreshZendesk().catch(() => {});
-      }
     }
   }
 
   if (run.status === "PAUSED") {
-    pausedBanner.classList.remove("hidden");
+    if (presentationActive(run.run_id)) {
+      pausedBanner.classList.add("hidden");
+      return;
+    }
     const wasRevised =
       !!state.pending_human_revision || Number(state.human_revision_count || 0) > 0;
     pausedBanner.querySelector("strong").textContent = wasRevised
       ? "Revised — review again"
       : "Needs your review";
     pausedBanner.querySelector("p").textContent = wasRevised
-      ? "The draft was updated from your notes. Approve to finish, or request another revision."
-      : "To change the draft, use Request revision with notes (Approve alone does not rewrite).";
+      ? "The draft was updated — reopen the review popup to approve or request another revision."
+      : "Review the draft in the popup — click below if you closed it.";
     document.getElementById("hitl-message").textContent = wasRevised
       ? "This is a revised draft after your feedback. Review it again, then approve or revise."
       : "Please review the draft. Comments only apply when you click Request revision.";
@@ -1226,10 +2486,25 @@ function renderHitl(run) {
       }</div>
     `;
 
-    // Prefer inline chat HITL; don't auto-open the modal.
-    if (modalAutoOpenedFor !== run.run_id) {
-      modalAutoOpenedFor = run.run_id;
-      document.getElementById("agent-chat")?.scrollIntoView({ behavior: "smooth", block: "end" });
+    const titleEl = document.getElementById("hitl-title");
+    if (titleEl) {
+      if (run.graph_name === "support_resolution") {
+        titleEl.textContent =
+          run.current_node === "human_escalate" ? "Review before sending" : "Review support reply";
+      } else {
+        titleEl.textContent = "Review draft report";
+      }
+    }
+
+    // Auto-open review popup so approval is impossible to miss.
+    const openKey = hitlAutoOpenKey(run);
+    if (hitlAutoOpenedFor !== openKey) {
+      hitlAutoOpenedFor = openKey;
+      openHitlModal();
+    } else if (!document.getElementById("hitl-modal")?.classList.contains("hidden")) {
+      document.getElementById("paused-banner")?.classList.add("hidden");
+    } else {
+      pausedBanner.classList.remove("hidden");
     }
   } else if ((run.error || "").includes("resume") && run.status !== "COMPLETED") {
     pausedBanner.classList.remove("hidden");
@@ -1239,10 +2514,11 @@ function renderHitl(run) {
     document.getElementById("hitl-message").textContent =
       run.error || "Run interrupted — you can resume from the last checkpoint.";
     preview.innerHTML = `<p class="muted">${esc(run.error || "")}</p>`;
+    openHitlModal();
   } else {
     closeHitlModal();
     if (run.status !== "PAUSED") {
-      modalAutoOpenedFor = null;
+      hitlAutoOpenedFor = null;
     }
   }
 }
@@ -1253,7 +2529,7 @@ function switchTab(tab) {
   if (tab === "report" || tab === "answer") {
     document.getElementById("report-view")?.scrollIntoView({ behavior: "smooth", block: "start" });
   } else if (tab === "agents") {
-    document.getElementById("agent-chat")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document.getElementById("main-chat-feed")?.scrollIntoView({ behavior: "smooth", block: "start" });
   } else if (tab === "trace" || tab === "state") {
     document.getElementById("tech-panel")?.setAttribute("open", "");
     document.getElementById("tech-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1287,6 +2563,238 @@ function collectRunSources(run) {
     });
   }
   return out;
+}
+
+function pipelineStepStatus(run, nodeName) {
+  if (runPresentation.runId === run.run_id && runPresentation.planLocked) {
+    return "pending";
+  }
+  if (runPresentation.runId === run.run_id && runPresentation.revealing) {
+    const events = traceEventsForRun(run);
+    let done = false;
+    for (let i = 0; i <= runPresentation.eventCutoff && i < events.length; i += 1) {
+      const ev = events[i];
+      if (ev.node_name === nodeName && (ev.outcome === "success" || ev.outcome === "ok")) {
+        done = true;
+      }
+    }
+    if (done) return "done";
+    if (runPresentation.liveNode === nodeName) {
+      const active = ["RUNNING", "RETRYING", "PENDING"].includes(run.status);
+      if (active && run.current_node === nodeName) return "running";
+      const ev = lastTraceEventForNode(run, nodeName);
+      if (ev?.outcome === "running") return "running";
+    }
+    return "pending";
+  }
+
+  const trace = run.trace || [];
+  const hits = trace.filter((ev) => ev.node_name === nodeName);
+  const last = hits.length ? hits[hits.length - 1] : null;
+  if (last?.outcome === "error") return "error";
+  if (last?.outcome === "paused") return "paused";
+  if (last?.outcome === "success") return "done";
+  const active = ["RUNNING", "RETRYING", "PENDING"].includes(run.status);
+  if (active && run.current_node === nodeName) return "running";
+  if (last?.outcome === "running") return "running";
+  return "pending";
+}
+
+function scrollToAgentCard(nodeName) {
+  const cards = document.querySelectorAll(`#main-chat-feed .chat-msg[data-node="${nodeName}"]`);
+  const card = cards.length ? cards[cards.length - 1] : null;
+  if (!card) return;
+  card.scrollIntoView({ behavior: "smooth", block: "center" });
+  card.classList.add("highlight-flash");
+  window.setTimeout(() => card.classList.remove("highlight-flash"), 1200);
+}
+
+function pipelineStepStatusLabel(status, step) {
+  if (status === "running") return "Working";
+  if (status === "done") return "Done";
+  if (status === "error") return "Failed";
+  if (status === "paused") return "Review";
+  if (step?.optional) return "If needed";
+  return "Queued";
+}
+
+/** Research runs: show the pipeline strip only after the Plan card is on screen. */
+function shouldShowTeamPipeline(run) {
+  if (!run || run.graph_name !== "research_report") return true;
+  if (runPresentation.planLocked && runPresentation.runId === run.run_id) return false;
+
+  const feed = document.getElementById("main-chat-feed");
+  if (feed?.querySelector('[data-plan-announce="1"][data-streaming="1"]')) return false;
+
+  const key = planStreamKey(run);
+  if (typedPlanKeys.has(key)) return true;
+
+  const settledPlan = feed?.querySelector('[data-plan-announce="1"][data-streaming="0"]');
+  if (settledPlan) return true;
+
+  if (["COMPLETED", "FAILED", "PAUSED"].includes(run.status)) {
+    return researchPlannerReady(run);
+  }
+
+  return false;
+}
+
+function renderTeamOrchestration(run) {
+  const root = document.getElementById("team-orchestration");
+  const list = document.getElementById("team-orchestration-steps");
+  const lead = document.getElementById("team-orchestration-lead");
+  if (!root || !list) return;
+
+  if (!selectedRunId || workspaceView === "report") {
+    root.classList.add("hidden");
+    return;
+  }
+
+  const rail = document.getElementById("run-pipeline-rail");
+  if (rail && !rail.classList.contains("hidden")) {
+    root.classList.add("hidden");
+    list.innerHTML = "";
+    return;
+  }
+
+  if (!shouldShowTeamPipeline(run)) {
+    root.classList.add("hidden");
+    list.innerHTML = "";
+    return;
+  }
+
+  const steps = buildPlanBoardSteps(run).filter((s) => {
+    if (s.node === "planner") return false;
+    if (s.node === "human_approve" && run.status !== "PAUSED") return false;
+    return true;
+  });
+
+  if (!steps.length) {
+    root.classList.add("hidden");
+    return;
+  }
+
+  root.classList.remove("hidden");
+  if (lead) {
+    const rec = String(run.state?.plan_recommendation || "").toLowerCase();
+    const path =
+      rec === "fast_path" ? "Fast path" : rec === "agentic_path" ? "Agentic path" : "Planned";
+    const n = steps.length;
+    lead.textContent = `${path} · ${n} agent${n === 1 ? "" : "s"} from the planner · shared run state`;
+  }
+
+  list.innerHTML = "";
+  steps.forEach((step, idx) => {
+    if (idx > 0) {
+      const arrow = document.createElement("span");
+      arrow.className = "team-orch-arrow";
+      arrow.setAttribute("aria-hidden", "true");
+      arrow.textContent = "→";
+      list.appendChild(arrow);
+    }
+    const meta = AGENT_META[step.node] || { label: step.node, icon: "•" };
+    const status = pipelineStepStatus(run, step.node);
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `team-orch-step team-orch-step--${status}`;
+    chip.dataset.node = step.node;
+    chip.setAttribute("role", "listitem");
+    chip.title = `Jump to ${meta.label} in the conversation`;
+    chip.innerHTML = `
+      <span class="team-orch-step-icon" aria-hidden="true">${esc(meta.icon || "•")}</span>
+      <span class="team-orch-step-name">${esc(meta.label)}</span>
+      <span class="team-orch-step-status">${esc(pipelineStepStatusLabel(status, step))}</span>
+    `;
+    chip.addEventListener("click", () => scrollToAgentCard(step.node));
+    list.appendChild(chip);
+  });
+}
+
+function updateRunHeaderSubtitle(run) {
+  const sub = document.getElementById("detail-subtitle");
+  if (!sub) return;
+  if (!selectedRunId || !run?.run_id) {
+    sub.classList.add("hidden");
+    sub.textContent = "";
+    return;
+  }
+  if (document.querySelector(".chat-app.has-sources")) {
+    sub.classList.add("hidden");
+    sub.textContent = "";
+    return;
+  }
+  sub.classList.remove("hidden");
+  if (run.graph_name === "support_resolution") {
+    sub.textContent =
+      "Cost-aware support: sentiment routes simple tickets to Fast (cheap) and complex ones to deep specialists, then Verifier.";
+  } else {
+    sub.textContent =
+      "Planner chooses which specialists run; the pipeline below updates only after the plan is ready.";
+  }
+}
+
+function renderRunPipelineRail(run) {
+  const root = document.getElementById("run-pipeline-rail");
+  const list = document.getElementById("pipeline-steps");
+  const sub = document.getElementById("pipeline-rail-sub");
+  if (!root || !list) return;
+
+  const steps = buildPlanBoardSteps(run).filter((s) => {
+    if (s.node === "planner") return false;
+    if (s.node === "human_approve" && run.status !== "PAUSED") return false;
+    return true;
+  });
+  if (!steps.length) {
+    root.classList.add("hidden");
+    list.innerHTML = "";
+    renderTeamOrchestration(run);
+    return;
+  }
+  root.classList.remove("hidden");
+
+  const state = run.state || {};
+  const rec = String(state.plan_recommendation || "").toLowerCase();
+  const path =
+    rec === "fast_path" ? "Fast path" : rec === "agentic_path" ? "Agentic path" : "Pipeline";
+  if (sub) {
+    sub.textContent =
+      run.status === "COMPLETED"
+        ? `${path} · completed`
+        : run.status === "FAILED"
+          ? `${path} · failed`
+          : `${path} · ${STATUS_LABELS[run.status] || run.status}`;
+  }
+
+  list.innerHTML = "";
+  steps.forEach((step, idx) => {
+    const meta = AGENT_META[step.node] || { icon: "•", label: step.node };
+    const status = pipelineStepStatus(run, step.node);
+    const li = document.createElement("li");
+    li.className = `pipeline-step pipeline-step--${status}${step.optional ? " optional" : ""}`;
+    li.dataset.node = step.node;
+    li.tabIndex = 0;
+    li.title = `Jump to ${meta.label} in the conversation`;
+    const statusLabel = pipelineStepStatusLabel(status, step);
+    li.innerHTML = `
+      <span class="pipeline-order" aria-hidden="true">${idx + 1}</span>
+      <span class="pipeline-icon" aria-hidden="true">${esc(meta.icon || "•")}</span>
+      <span class="pipeline-copy">
+        <span class="pipeline-name">${esc(meta.label)}</span>
+        <span class="pipeline-reason">${esc(step.reason || meta.role || "")}</span>
+      </span>
+      <span class="pipeline-badge">${esc(statusLabel)}</span>
+    `;
+    const jump = () => scrollToAgentCard(step.node);
+    li.addEventListener("click", jump);
+    li.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        jump();
+      }
+    });
+    list.appendChild(li);
+  });
+  renderTeamOrchestration(run);
 }
 
 function renderSources(run) {
@@ -1333,6 +2841,9 @@ function renderSources(run) {
 function hideSourcesPanel() {
   document.getElementById("right-panel")?.classList.add("hidden");
   document.querySelector(".chat-app")?.classList.remove("has-sources");
+  document.getElementById("run-pipeline-rail")?.classList.add("hidden");
+  const pipelineList = document.getElementById("pipeline-steps");
+  if (pipelineList) pipelineList.innerHTML = "";
   const list = document.getElementById("sources-list");
   if (list) list.innerHTML = "";
   const countEl = document.getElementById("sources-count");
@@ -1344,6 +2855,11 @@ function hideSourcesPanel() {
   }
   const agents = document.getElementById("agent-chat");
   if (agents) agents.innerHTML = "";
+  const mainFeed = document.getElementById("main-chat-feed");
+  if (mainFeed) {
+    mainFeed.innerHTML = "";
+    mainFeed.classList.add("hidden");
+  }
   const prompt = document.getElementById("user-prompt");
   if (prompt) prompt.innerHTML = "";
 }
@@ -1363,10 +2879,13 @@ const EXEC_LOG_STEPS = {
   support_resolution: [
     { node: "knowledge_lookup", label: "Reading knowledge docs..." },
     { node: "frontline", label: "Triaging ticket..." },
-    { node: "sentiment", label: "Assessing tone..." },
-    { node: "faq_agent", label: "Drafting FAQ reply..." },
-    { node: "technical_agent", label: "Drafting technical reply..." },
-    { node: "billing_agent", label: "Drafting billing reply..." },
+    { node: "sentiment", label: "Routing by sentiment & complexity..." },
+    { node: "fast_agent", label: "Fast path — drafting cheap FAQ reply..." },
+    { node: "technical_agent", label: "Deep path — technical reply..." },
+    { node: "billing_agent", label: "Deep path — billing reply..." },
+    { node: "account_agent", label: "Deep path — account reply..." },
+    { node: "outage_agent", label: "Deep path — outage reply..." },
+    { node: "integration_agent", label: "Deep path — integration reply..." },
     { node: "quality_critic", label: "Verifying reply quality..." },
     { node: "fixer", label: "Fixing agent failure..." },
     { node: "human_escalate", label: "Waiting for your review..." },
@@ -1374,96 +2893,18 @@ const EXEC_LOG_STEPS = {
   ],
 };
 
-function renderLiveLog(run) {
-  const panel = document.getElementById("live-log");
-  const list = document.getElementById("live-log-list");
-  if (!panel || !list) return;
-
-  const steps = EXEC_LOG_STEPS[run.graph_name] || EXEC_LOG_STEPS.research_report;
-  const events = run.trace || [];
-  const byNode = {};
-  for (const ev of events) {
-    // Keep the latest event for each node.
-    byNode[ev.node_name] = ev;
-  }
-
-  // Only show steps that appear in this run's path or are currently running.
-  const touched = new Set(Object.keys(byNode));
-  if (run.current_node) touched.add(run.current_node);
-
-  const visible = steps.filter((step) => {
-    // Always show steps once anything has started, but hide specialist branches
-    // that never ran (support FAQ vs billing etc.).
-    if (["faq_agent", "technical_agent", "billing_agent"].includes(step.node)) {
-      return touched.has(step.node);
-    }
-    if (step.node === "fixer") {
-      return touched.has(step.node);
-    }
-    if (step.node === "human_approve" || step.node === "human_escalate") {
-      return touched.has(step.node) || run.status === "PAUSED";
-    }
-    return true;
-  });
-
-  list.innerHTML = "";
-  let any = false;
-  for (const step of visible) {
-    const ev = byNode[step.node];
-    let cls = "pending";
-    let mark = "○";
-    if (ev?.outcome === "success") {
-      cls = "done";
-      mark = "✓";
-    } else if (ev?.outcome === "error") {
-      cls = "error";
-      mark = "✕";
-    } else if (ev?.outcome === "paused" || (run.status === "PAUSED" && run.current_node === step.node)) {
-      cls = "paused";
-      mark = "★";
-    } else if (
-      ev?.outcome === "running" ||
-      (["RUNNING", "RETRYING", "PENDING"].includes(run.status) && run.current_node === step.node)
-    ) {
-      cls = "active";
-      mark = "●";
-    } else if (!ev && !touched.has(step.node) && !events.length) {
-      // Before first event, keep pending.
-      cls = "pending";
-    } else if (!ev) {
-      // Not reached yet (or skipped branch already filtered).
-      cls = "pending";
-    }
-
-    // Hide untouched future steps until the run has at least started,
-    // but once started show the pipeline ahead as pending.
-    if (!events.length && !["RUNNING", "RETRYING", "PENDING"].includes(run.status)) {
-      continue;
-    }
-
-    any = true;
-    const li = document.createElement("li");
-    li.className = cls;
-    const label =
-      cls === "active" ? step.label : step.label.replace(/\.\.\.$/, cls === "done" ? "" : "...");
-    li.innerHTML = `<span class="log-mark" aria-hidden="true">${mark}</span><span class="log-text">${esc(
-      label || step.label
-    )}</span>`;
-    list.appendChild(li);
-  }
-
-  panel.classList.toggle("hidden", !any);
+function renderLiveLog(_run) {
+  // Live execution checklist removed — progress is shown in the main agent chat.
 }
 
 function hideLiveLog() {
-  document.getElementById("live-log")?.classList.add("hidden");
-  const list = document.getElementById("live-log-list");
-  if (list) list.innerHTML = "";
+  // no-op (panel removed from HTML)
 }
 
 function defaultWorkspaceView(status) {
-  if (status === "COMPLETED") return "report";
+  if (status === "FAILED") return "report";
   if (status === "PAUSED") return "activity";
+  if (status === "COMPLETED") return "report";
   if (["RUNNING", "RETRYING", "PENDING"].includes(status)) return "activity";
   return "report";
 }
@@ -1487,34 +2928,42 @@ function setWorkspaceView(view, { persist = true, status = null } = {}) {
     btn.setAttribute("aria-selected", on ? "true" : "false");
   });
 
-  app?.classList.toggle("view-report", workspaceView === "report");
-  app?.classList.toggle("view-activity", workspaceView === "activity");
-  // Hide composer while inspecting a run — use + New task instead.
+  if (workspaceView === "report") {
+    app?.classList.add("view-report");
+    app?.classList.remove("view-activity");
+  } else {
+    app?.classList.remove("view-report");
+    app?.classList.add("view-activity");
+  }
   form?.classList.add("composer-tucked");
 
-  if (workspaceView === "report") {
-    right?.classList.add("hidden");
-    app?.classList.remove("has-sources");
-  } else {
+  // Right rail: plan queue + sources whenever a run is open.
+  if (selectedRunId) {
     right?.classList.remove("hidden");
     app?.classList.add("has-sources");
   }
 
-  // Completed + Report: hide process chrome. Activity keeps the checklist/agents.
+  // Completed + Report: hide process chrome in the center column only.
   if (st === "COMPLETED" && workspaceView === "report") {
     document.getElementById("simple-progress")?.classList.add("hidden");
+    document.getElementById("plan-board")?.classList.add("hidden");
+    document.getElementById("main-chat-feed")?.classList.add("hidden");
     document.getElementById("live-log")?.classList.add("hidden");
     document.getElementById("delivered-banner")?.classList.add("hidden");
     document.getElementById("user-prompt")?.classList.add("prompt-compact");
   } else {
     document.getElementById("user-prompt")?.classList.remove("prompt-compact");
-    if (st === "COMPLETED" && workspaceView === "activity") {
-      document.getElementById("simple-progress")?.classList.remove("hidden");
+    if (workspaceView === "activity" || st !== "COMPLETED") {
+      document.getElementById("main-chat-feed")?.classList.remove("hidden");
     }
   }
 }
 
 function applyRunLayout(run) {
+  if (presentationActive(run.run_id)) {
+    setWorkspaceView("activity", { persist: false, status: run.status });
+    return;
+  }
   const status = run.status;
   const preferred =
     (selectedRunId && workspaceViewPrefs.get(selectedRunId)) ||
@@ -1526,10 +2975,15 @@ document.getElementById("view-switcher")?.addEventListener("click", (e) => {
   const btn = e.target.closest(".view-tab");
   if (!btn || !btn.dataset.view) return;
   setWorkspaceView(btn.dataset.view);
+  if (selectedRunId) selectRun(selectedRunId);
 });
 
 async function selectRun(runId) {
+  if (selectedRunId && selectedRunId !== runId) {
+    resetRunPresentation(runId);
+  }
   selectedRunId = runId;
+  setSidebarLandingHidden(false);
   showEmptyState(false);
   await refreshRuns();
   const run = await api(`/api/runs/${runId}`);
@@ -1549,42 +3003,75 @@ async function selectRun(runId) {
     `${revisions}id ${run.run_id} · step ${run.step} · updated ${fmtTime(run.updated_at)}`;
 
   renderUserPrompt(run);
-  renderSimpleProgress(run);
+  renderGraphPath(run);
   renderLiveLog(run);
-  renderAgentFeed(run);
+  const liveThinkingActive =
+    liveSource &&
+    liveRunId === runId &&
+    ["RUNNING", "RETRYING", "PENDING"].includes(run.status);
+  const skipFeedRebuild = liveThinkingActive && feedHasLiveOrStreamingPlan();
+  const staged = presentationActive(runId);
+
+  if (staged && runPresentation.revealing) {
+    document.getElementById("main-chat-feed")?.classList.remove("hidden");
+  } else if (staged && runPresentation.planLocked) {
+    renderAgentFeed(run);
+  } else if (!skipFeedRebuild) {
+    renderAgentFeed(run);
+  } else {
+    document.getElementById("main-chat-feed")?.classList.remove("hidden");
+  }
   renderReport(run);
   renderTrace(run);
   renderHitl(run);
   renderSources(run);
+  renderRunPipelineRail(run);
+  updateRunHeaderSubtitle(run);
   renderCostTelemetry(run);
+  maybeKickStuckAgentSequence(run);
+  if (!["RUNNING", "RETRYING", "PENDING"].includes(run.status)) {
+    hideAgentSpotlight();
+  }
+  if (run.status === "COMPLETED" && lastStatus !== "COMPLETED") {
+    workspaceViewPrefs.delete(run.run_id);
+  }
   applyRunLayout(run);
   lastStatus = run.status;
   document.getElementById("state-view").textContent = JSON.stringify(run.state, null, 2);
 
   if (pollTimer) clearInterval(pollTimer);
-  if (["RUNNING", "RETRYING", "PENDING"].includes(run.status)) {
+  const keepPolling =
+    ["RUNNING", "RETRYING", "PENDING"].includes(run.status) ||
+    (runPresentation.revealing && runPresentation.runId === runId);
+  if (keepPolling) {
+    connectLiveStream(runId);
     pollTimer = setInterval(() => selectRun(runId), 2000);
+  } else {
+    disconnectLiveStream();
   }
 }
 
 document.getElementById("start-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const pipeline = document.getElementById("pipeline").value || "research_report";
+  const pipeline = document.getElementById("pipeline").value || "support_resolution";
   const input = document.getElementById("composer-input");
   const text = (input?.value || "").trim();
   let payload;
   if (pipeline === "support_resolution") {
+    if (text.length < 5) {
+      alert("Paste the customer's message (at least a short sentence).");
+      return;
+    }
+    // Derive a short subject from the first line / snippet — no separate subject field in UI.
+    const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || text;
+    const subject = firstLine.trim().slice(0, 120);
     payload = {
       graph: "support_resolution",
-      subject: document.getElementById("ticket-subject").value.trim(),
+      subject,
       message: text,
       customer_name: document.getElementById("customer-name").value.trim() || "Customer",
       source: "manual",
     };
-    if (!payload.subject || !payload.message) {
-      alert("Enter the ticket subject (above the box) and the customer message.");
-      return;
-    }
   } else {
     if (text.length < 2) {
       alert("Type what you want researched.");
@@ -1606,9 +3093,17 @@ document.getElementById("start-form").addEventListener("submit", async (e) => {
   });
   input.value = "";
   input.style.height = "";
-  resetAdvancedToggles();
+  // Keep Deep research / Human review / budget picks for the next run in this session.
+  // They only reset on New task / workflow picker (resetWorkflowPicker).
   await refreshRuns();
+  resetRunPresentation(data.run_id);
+  // Research stages the feed (planner first). Support has no planner — show every
+  // agent card + thinking immediately or the feed stays empty forever.
+  runPresentation.eventCutoff =
+    pipeline === "research_report" ? -1 : Infinity;
+  workspaceViewPrefs.delete(data.run_id);
   await selectRun(data.run_id);
+  setWorkspaceView("activity", { persist: true, status: "PENDING" });
 });
 
 // Composer behaves like a chat box: Enter sends, Shift+Enter is a newline.
@@ -1627,6 +3122,8 @@ composerInput?.addEventListener("input", () => {
 function showEmptyState(show) {
   document.getElementById("empty-state")?.classList.toggle("hidden", !show);
   document.getElementById("simple-progress")?.classList.toggle("hidden", show);
+  document.getElementById("plan-board")?.classList.toggle("hidden", show);
+  document.getElementById("main-chat-feed")?.classList.toggle("hidden", show);
   // Hero mode: top-aligned landing (workflow picker + composer).
   document.querySelector(".chat-main")?.classList.toggle("hero", show);
   // Keep technical details out of the chat surface.
@@ -1642,9 +3139,17 @@ function showEmptyState(show) {
     document.getElementById("start-form")?.classList.remove("composer-tucked");
     document.querySelector(".chat-app")?.classList.remove("view-report", "view-activity", "has-sources");
     document.getElementById("user-prompt")?.classList.remove("prompt-compact");
+    document.getElementById("team-orchestration")?.classList.add("hidden");
+    document.getElementById("detail-subtitle")?.classList.add("hidden");
+    hideAgentSpotlight();
     workspaceView = null;
     const chat = document.getElementById("agent-chat");
     if (chat) chat.innerHTML = "";
+    const mainFeed = document.getElementById("main-chat-feed");
+    if (mainFeed) {
+      mainFeed.innerHTML = "";
+      mainFeed.classList.add("hidden");
+    }
     const prompt = document.getElementById("user-prompt");
     if (prompt) prompt.innerHTML = "";
     // New task / landing always starts at workflow picker.
@@ -1656,22 +3161,31 @@ function showEmptyState(show) {
 
 function resetWorkflowPicker() {
   selectedWorkflow = null;
-  document.getElementById("workflow-picker")?.classList.remove("hidden");
-  document.getElementById("compose-hero")?.classList.add("hidden");
-  document.getElementById("start-form")?.classList.add("composer-awaiting");
-  document.querySelector(".composer-pipeline-wrap")?.classList.remove("hidden");
   document.querySelectorAll(".workflow-card").forEach((btn) => btn.classList.remove("selected"));
   if (composerInput) {
     composerInput.value = "";
     composerInput.style.height = "";
   }
   resetAdvancedToggles();
+  applyWorkflowPickerVisibility();
+
+  if (UI_VISIBLE_WORKFLOWS.length === 1) {
+    selectWorkflow(UI_VISIBLE_WORKFLOWS[0]);
+    return;
+  }
+
+  document.getElementById("workflow-picker")?.classList.remove("hidden");
+  document.getElementById("compose-hero")?.classList.add("hidden");
+  document.getElementById("start-form")?.classList.add("composer-awaiting");
+  document.querySelector(".composer-pipeline-wrap")?.classList.remove("hidden");
+  setSidebarLandingHidden(true);
 }
 
 function selectWorkflow(workflowId) {
   const sel = document.getElementById("pipeline");
   if (!sel) return;
   selectedWorkflow = workflowId;
+  setSidebarLandingHidden(false);
   if ([...sel.options].some((o) => o.value === workflowId)) {
     sel.value = workflowId;
   }
@@ -1693,11 +3207,14 @@ function selectWorkflow(workflowId) {
   const detailTitle = document.getElementById("detail-title");
   const kicker = document.getElementById("detail-kicker");
   if (isSupport) {
-    if (desc)
+    if (desc) {
       desc.textContent =
-        "Describe the customer issue — agents will draft a policy-aware reply.";
-    if (detailTitle) detailTitle.textContent = "Customer support ticket";
-    if (kicker) kicker.textContent = "Support workflow";
+        UI_VISIBLE_WORKFLOWS.length === 1
+          ? "Paste the ticket below — triage, routing, verification, and reply drafting run automatically."
+          : "Describe the customer issue — agents will draft a policy-aware reply.";
+    }
+    if (detailTitle) detailTitle.textContent = "Customer support";
+    if (kicker) kicker.textContent = "New ticket";
   } else {
     if (desc) desc.textContent = "Ask anything for a detailed report at one place.";
     if (detailTitle) detailTitle.textContent = "Research report";
@@ -1709,7 +3226,7 @@ function selectWorkflow(workflowId) {
 
 document.getElementById("workflow-picker")?.addEventListener("click", (e) => {
   const card = e.target.closest("[data-workflow]");
-  if (!card) return;
+  if (!card || card.classList.contains("hidden")) return;
   selectWorkflow(card.getAttribute("data-workflow"));
 });
 
@@ -1758,7 +3275,11 @@ document.getElementById("resources-fold")?.addEventListener("toggle", (e) => {
 document.getElementById("new-task-btn")?.addEventListener("click", () => {
   selectedRunId = null;
   agentCardOpenPrefs.clear();
+  handlePlanReadyBusy = null;
+  resetRunPresentation(null);
+  runPresentation.runId = null;
   if (pollTimer) clearInterval(pollTimer);
+  disconnectLiveStream();
   lastStatus = null;
   document.getElementById("detail-title").textContent = "Ready when you are.";
   document.getElementById("detail-kicker").textContent = "New task";
@@ -1784,12 +3305,10 @@ function syncPipelineForm() {
       : "Ask anything — e.g. Edge AI market for industrial IoT";
   }
 
-  // Knowledge upload and Zendesk are support-pipeline concerns.
-  document.getElementById("knowledge-panel")?.classList.toggle("hidden", !isSupport);
-  document.getElementById("integrations-panel")?.classList.toggle("hidden", !isSupport);
+  // Company knowledge is org-wide; customer tickets are separate below.
+  document.getElementById("sidebar-company")?.classList.toggle("hidden", !isSupport);
   if (isSupport) {
     refreshKnowledge().catch(() => {});
-    refreshZendesk().catch(() => {});
   }
   syncAdvancedPanel(id);
 }
@@ -1899,7 +3418,6 @@ async function loadPipelines() {
     pipelines = data.pipelines || [];
   } catch {
     pipelines = [
-      { id: "research_report", label: "Research report", description: "", input_mode: "research" },
       {
         id: "support_resolution",
         label: "Customer Support Resolution Network",
@@ -1908,6 +3426,7 @@ async function loadPipelines() {
       },
     ];
   }
+  pipelines = pipelines.filter((p) => isWorkflowVisibleInUi(p.id));
   sel.innerHTML = "";
   for (const p of pipelines) {
     const opt = document.createElement("option");
@@ -1917,8 +3436,12 @@ async function loadPipelines() {
   }
   sel.addEventListener("change", syncPipelineForm);
   syncPipelineForm();
+  applyWorkflowPickerVisibility();
 }
-loadPipelines();
+
+loadPipelines().then(() => {
+  if (!selectedRunId) showEmptyState(true);
+});
 
 async function loadReportTypes() {
   const sel = document.getElementById("report-type");
@@ -1951,13 +3474,20 @@ async function refreshKnowledge() {
     list.innerHTML = "";
     for (const d of docs) {
       const li = document.createElement("li");
-      li.innerHTML = `<span><strong>${esc(d.filename)}</strong> · ${esc(d.char_count)} chars · ${esc(
-        d.chunk_count
-      )} chunks</span>`;
+      li.className = "knowledge-doc-item";
+      li.innerHTML = `
+        <div class="knowledge-doc-copy">
+          <strong class="knowledge-doc-name" title="${esc(d.filename)}">${esc(d.filename)}</strong>
+          <span class="knowledge-doc-meta">${esc(d.char_count)} chars · ${esc(d.chunk_count)} chunk${
+        d.chunk_count === 1 ? "" : "s"
+      }</span>
+        </div>`;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "ghost danger-text";
+      btn.className = "ghost danger-text knowledge-doc-delete";
       btn.textContent = "Delete";
+      btn.title = "Remove document";
+      btn.setAttribute("aria-label", `Delete ${d.filename}`);
       btn.addEventListener("click", async () => {
         await api(`/api/knowledge/documents/${d.doc_id}`, { method: "DELETE" });
         await refreshKnowledge();
@@ -1997,127 +3527,19 @@ document.getElementById("knowledge-form")?.addEventListener("submit", async (e) 
     return;
   }
   input.value = "";
+  const fileLabel = document.getElementById("knowledge-file-name");
+  if (fileLabel) fileLabel.textContent = "No file selected";
   status.textContent = `Uploaded ${data.document?.filename} (${data.document?.chunk_count} chunks)`;
   await refreshKnowledge();
 });
 
-// --- Zendesk simulator UI ---
-
-async function refreshZendesk() {
-  const badge = document.getElementById("zd-badge");
-  const statusEl = document.getElementById("zd-status");
-  const connectedBlock = document.getElementById("zd-connected-block");
-  const connectBtn = document.getElementById("zd-connect-btn");
-  const disconnectBtn = document.getElementById("zd-disconnect-btn");
-  const ticketList = document.getElementById("zd-ticket-list");
-  const deliveryList = document.getElementById("zd-delivery-list");
-  if (!badge) return;
-
-  try {
-    const st = await api("/api/integrations/zendesk");
-    badge.textContent = st.connected ? "connected · simulator" : "disconnected";
-    badge.className = `pill ${st.connected ? "COMPLETED" : ""}`;
-    statusEl.textContent = st.connected
-      ? `Connected to ${st.subdomain}.zendesk.com (simulated) · ${st.open_tickets} open ticket(s)`
-      : "Not connected — click Connect to load sample inbound tickets.";
-    connectedBlock.classList.toggle("hidden", !st.connected);
-    connectBtn.classList.toggle("hidden", st.connected);
-    disconnectBtn.classList.toggle("hidden", !st.connected);
-
-    if (!st.connected) {
-      if (ticketList) ticketList.innerHTML = "";
-      if (deliveryList) deliveryList.innerHTML = "";
-      return;
-    }
-
-    const [ticketsData, deliveriesData] = await Promise.all([
-      api("/api/integrations/zendesk/tickets?open_only=false"),
-      api("/api/integrations/zendesk/deliveries"),
-    ]);
-    const tickets = ticketsData.tickets || [];
-    const deliveries = deliveriesData.deliveries || [];
-
-    if (ticketList) {
-      ticketList.innerHTML = "";
-      if (!tickets.length) {
-        ticketList.innerHTML = "<li><span class='muted'>No tickets yet</span></li>";
-      }
-      for (const t of tickets) {
-        const li = document.createElement("li");
-        const solved = t.status === "solved";
-        const statusHtml = solved
-          ? `<span class="zd-solved">solved · reply sent</span>`
-          : `<em>${esc(t.status)}</em>`;
-        li.innerHTML = `<span><strong>${esc(t.external_ticket_id)}</strong> · ${esc(
-          t.subject
-        )} · ${statusHtml}<br/><span class="muted">${esc(t.customer_name)} · ${esc(
-          t.customer_plan
-        )}</span></span>`;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        if (solved) {
-          btn.textContent = "Delivered";
-          btn.disabled = true;
-          btn.className = "ghost";
-        } else {
-          btn.textContent = "Resolve";
-          btn.addEventListener("click", () => startZendeskTicket(t.external_ticket_id));
-        }
-        li.appendChild(btn);
-        ticketList.appendChild(li);
-      }
-    }
-
-    if (deliveryList) {
-      deliveryList.innerHTML = "";
-      if (!deliveries.length) {
-        deliveryList.innerHTML =
-          "<li><span class='muted'>No outbound deliveries yet — approve a Zendesk-sourced run to see one.</span></li>";
-      }
-      for (const d of deliveries) {
-        const li = document.createElement("li");
-        li.innerHTML = `<span><strong>${esc(d.external_ticket_id)}</strong> · HTTP ${esc(
-          d.http_status
-        )} · ${esc(d.status)}<br/><span class="muted">${esc(d.detail || "")} · ${esc(
-          d.created_at || ""
-        )}</span></span>`;
-        deliveryList.appendChild(li);
-      }
-    }
-  } catch (err) {
-    if (statusEl) statusEl.textContent = String(err);
-  }
-}
-
-async function startZendeskTicket(ticketId) {
-  if (!ticketId) {
-    alert("Pick a Zendesk ticket first.");
-    return;
-  }
-  const data = await api(`/api/integrations/zendesk/tickets/${encodeURIComponent(ticketId)}/start-run`, {
-    method: "POST",
-    body: "{}",
-  });
-  switchTab("answer");
-  await refreshRuns();
-  await selectRun(data.run_id);
-  await refreshZendesk();
-}
-
-document.getElementById("zd-connect-btn")?.addEventListener("click", async () => {
-  await api("/api/integrations/zendesk/connect", {
-    method: "POST",
-    body: JSON.stringify({ subdomain: "acme-demo" }),
-  });
-  await refreshZendesk();
+document.getElementById("knowledge-file")?.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  const label = document.getElementById("knowledge-file-name");
+  if (!label) return;
+  label.textContent = file ? file.name : "No file selected";
+  label.title = file ? file.name : "";
 });
-
-document.getElementById("zd-disconnect-btn")?.addEventListener("click", async () => {
-  await api("/api/integrations/zendesk/disconnect", { method: "POST", body: "{}" });
-  await refreshZendesk();
-});
-
-document.getElementById("zd-refresh-btn")?.addEventListener("click", () => refreshZendesk());
 
 function slugify(s) {
   return String(s || "report")
@@ -2157,10 +3579,8 @@ document.getElementById("print-btn")?.addEventListener("click", () => {
 });
 
 document.getElementById("view-final-btn")?.addEventListener("click", () => {
-  document.getElementById("answer-section")?.scrollIntoView({
-    behavior: "smooth",
-    block: "start",
-  });
+  setWorkspaceView("report", { persist: true, status: lastStatus });
+  if (selectedRunId) selectRun(selectedRunId);
 });
 
 async function submitHitlDecision(decision, comment) {
@@ -2178,6 +3598,12 @@ async function submitHitlDecision(decision, comment) {
   };
   setTimeout(watch, 500);
 }
+
+document.getElementById("main-chat-feed")?.addEventListener("click", (e) => {
+  if (e.target.closest("[data-open-hitl]")) {
+    openHitlModal();
+  }
+});
 
 document.getElementById("agent-chat")?.addEventListener("click", async (e) => {
   const copyBtn = e.target.closest(".agent-copy");
@@ -2197,23 +3623,6 @@ document.getElementById("agent-chat")?.addEventListener("click", async (e) => {
     }
     return;
   }
-
-  const btn = e.target.closest("[data-chat-hitl]");
-  if (!btn || !selectedRunId) return;
-  const decision = btn.getAttribute("data-chat-hitl");
-  const commentEl = document.getElementById("chat-hitl-comment");
-  const comment = (commentEl?.value || "").trim();
-  if (decision === "revise" && !comment) {
-    alert("Add revision notes before requesting a revision.");
-    return;
-  }
-  if (decision === "approve" && comment) {
-    const ok = confirm(
-      "You typed feedback, but Approve does not rewrite.\n\nOK = approve as-is\nCancel = use Request revision"
-    );
-    if (!ok) return;
-  }
-  await submitHitlDecision(decision, comment);
 });
 
 document.getElementById("approve-btn").addEventListener("click", async () => {
@@ -2267,7 +3676,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeHitlModal();
 });
 
-showEmptyState(true);
 refreshRuns().catch(console.error);
 setInterval(() => refreshRuns().catch(() => {}), 5000);
 
@@ -2277,11 +3685,25 @@ function setSidebarCollapsed(collapsed) {
   const app = document.querySelector(".chat-app");
   const showBtn = document.getElementById("sidebar-show-btn");
   app?.classList.toggle("sidebar-collapsed", !!collapsed);
-  showBtn?.classList.toggle("hidden", !collapsed);
+  if (!app?.classList.contains("sidebar-landing-hidden")) {
+    showBtn?.classList.toggle("hidden", !collapsed);
+  }
   try {
     localStorage.setItem("ao_sidebar_collapsed", collapsed ? "1" : "0");
   } catch {
     /* ignore */
+  }
+}
+
+function setSidebarLandingHidden(hidden) {
+  const app = document.querySelector(".chat-app");
+  const showBtn = document.getElementById("sidebar-show-btn");
+  app?.classList.toggle("sidebar-landing-hidden", !!hidden);
+  if (hidden) {
+    showBtn?.classList.add("hidden");
+  } else {
+    const collapsed = app?.classList.contains("sidebar-collapsed");
+    showBtn?.classList.toggle("hidden", !collapsed);
   }
 }
 

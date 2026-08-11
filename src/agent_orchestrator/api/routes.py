@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent_orchestrator.api.auth import (
@@ -34,7 +35,6 @@ from agent_orchestrator.examples.research_report_pipeline import (
     default_initial_state,
 )
 from agent_orchestrator.examples.support_resolution_pipeline import default_support_state
-from agent_orchestrator.integrations import get_zendesk_sim
 from agent_orchestrator.knowledge import extract_text_from_bytes, get_knowledge_store
 
 public_router = APIRouter(prefix="/api")
@@ -60,20 +60,6 @@ class StartRunRequest(BaseModel):
     config_override: dict[str, Any] | None = None
     # Dashboard Advanced presets: "deep_research" | "force_human_review"
     ui_preset: str | None = Field(default=None, max_length=64)
-
-
-class ZendeskConnectRequest(BaseModel):
-    subdomain: str = Field(default="acme-demo", max_length=80)
-
-
-class ZendeskWebhookRequest(BaseModel):
-    external_ticket_id: str | None = None
-    subject: str = Field(..., min_length=2, max_length=300)
-    message: str = Field(..., min_length=5, max_length=5000)
-    customer_name: str = "Customer"
-    customer_plan: str = "Pro"
-    customer_email: str | None = None
-    priority: str = "normal"
 
 
 class ApproveRequest(BaseModel):
@@ -250,7 +236,18 @@ async def _create_run_idempotent(
 @limiter.limit("60/minute")
 async def health(request: Request) -> dict[str, Any]:
     def _payload() -> dict[str, Any]:
-        return {"status": "ok", "auth_required": auth_enabled(), "cache": cache_stats()}
+        from agent_orchestrator.llm import get_gemini_client
+
+        client = get_gemini_client()
+        return {
+            "status": "ok",
+            "auth_required": auth_enabled(),
+            "cache": cache_stats(),
+            "llm": {
+                "provider": getattr(client, "provider", type(client).__name__),
+                "model": getattr(client, "model", None),
+            },
+        }
 
     return cached_get(health_cache, "health", _payload)
 
@@ -362,6 +359,56 @@ async def get_run(request: Request, run_id: str) -> dict[str, Any]:
     if run is None:
         raise HTTPException(404, "Run not found")
     return _serialize(run)
+
+
+@router.get("/runs/{run_id}/live")
+@limiter.limit("30/minute")
+async def live_run_events(request: Request, run_id: str) -> StreamingResponse:
+    """Server-Sent Events: live thinking tokens while agents (esp. planner) stream."""
+    import asyncio
+    import json
+
+    from agent_orchestrator.core.live_bus import live_bus
+
+    run = await runner_registry.get_store().load_run(run_id)
+    if run is None:
+        raise HTTPException(404, "Run not found")
+
+    async def event_gen():
+        queue = live_bus.subscribe(run_id)
+        try:
+            yield f"data: {json.dumps({'type': 'hello', 'run_id': run_id})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=12.0)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    # Stop when the run is already terminal and no more events.
+                    latest = await runner_registry.get_store().load_run(run_id)
+                    if latest and latest.status.value in {"COMPLETED", "FAILED", "PAUSED"}:
+                        yield f"data: {json.dumps({'type': 'run_status', 'status': latest.status.value})}\n\n"
+                        if queue.empty():
+                            break
+                    continue
+                yield f"data: {json.dumps(event)}\n\n"
+                if event.get("type") in {"plan_ready", "run_done"}:
+                    # Keep socket briefly for trailing events, then end.
+                    await asyncio.sleep(0.05)
+            yield f"data: {json.dumps({'type': 'bye'})}\n\n"
+        finally:
+            live_bus.unsubscribe(run_id, queue)
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.delete("/runs/{run_id}")
@@ -538,88 +585,3 @@ async def delete_knowledge_doc(request: Request, doc_id: str) -> dict[str, Any]:
     if not ok:
         raise HTTPException(404, "Document not found")
     return {"ok": True, "deleted": doc_id}
-
-
-# --- Integrations (Zendesk simulator) ---
-
-
-@router.get("/integrations/zendesk")
-@limiter.limit("60/minute")
-async def zendesk_status(request: Request) -> dict[str, Any]:
-    return get_zendesk_sim().status()
-
-
-@router.post("/integrations/zendesk/connect")
-@limiter.limit("20/minute")
-async def zendesk_connect(request: Request, body: ZendeskConnectRequest) -> dict[str, Any]:
-    return get_zendesk_sim().connect(subdomain=body.subdomain.strip() or "acme-demo")
-
-
-@router.post("/integrations/zendesk/disconnect")
-@limiter.limit("20/minute")
-async def zendesk_disconnect(request: Request) -> dict[str, Any]:
-    return get_zendesk_sim().disconnect()
-
-
-@router.get("/integrations/zendesk/tickets")
-@limiter.limit("60/minute")
-async def zendesk_list_tickets(request: Request, open_only: bool = True) -> dict[str, Any]:
-    sim = get_zendesk_sim()
-    return {"tickets": sim.list_tickets(open_only=open_only), "status": sim.status()}
-
-
-@router.get("/integrations/zendesk/tickets/{ticket_id}")
-@limiter.limit("60/minute")
-async def zendesk_get_ticket(request: Request, ticket_id: str) -> dict[str, Any]:
-    ticket = get_zendesk_sim().get_ticket(ticket_id)
-    if ticket is None:
-        raise HTTPException(404, "Ticket not found")
-    return {"ticket": ticket}
-
-
-@router.post("/integrations/zendesk/webhook")
-@limiter.limit("30/minute")
-async def zendesk_webhook(request: Request, body: ZendeskWebhookRequest) -> dict[str, Any]:
-    """Simulate Zendesk pushing a new inbound ticket."""
-    ticket = get_zendesk_sim().ingest_webhook(body.model_dump())
-    return {"ok": True, "ticket": ticket}
-
-
-@router.get("/integrations/zendesk/deliveries")
-@limiter.limit("60/minute")
-async def zendesk_deliveries(request: Request, limit: int = 50) -> dict[str, Any]:
-    return {"deliveries": get_zendesk_sim().list_deliveries(limit=limit)}
-
-
-@router.post("/integrations/zendesk/tickets/{ticket_id}/start-run")
-@limiter.limit("5/hour")
-async def zendesk_start_run(
-    request: Request,
-    ticket_id: str,
-    background: BackgroundTasks,
-) -> dict[str, Any]:
-    """Pull an inbound Zendesk ticket into the support resolution pipeline."""
-    sim = get_zendesk_sim()
-    if not sim.status()["connected"]:
-        raise HTTPException(400, "Connect Zendesk (simulator) first")
-    ticket = sim.get_ticket(ticket_id)
-    if ticket is None:
-        raise HTTPException(404, "Ticket not found")
-
-    body = StartRunRequest(
-        graph="support_resolution",
-        subject=ticket["subject"],
-        message=ticket["message"],
-        customer_name=ticket.get("customer_name") or "Customer",
-        customer_plan=ticket.get("customer_plan") or "Pro",
-        customer_email=ticket.get("customer_email"),
-        source="zendesk",
-        external_ticket_id=ticket["external_ticket_id"],
-    )
-    return await _create_run_idempotent(
-        request=request,
-        body=body,
-        background=background,
-        default_key=f"zendesk:{ticket['external_ticket_id']}",
-        extra_response={"ticket": ticket},
-    )
