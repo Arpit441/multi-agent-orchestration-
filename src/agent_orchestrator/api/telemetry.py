@@ -33,10 +33,22 @@ def _iso_to_ms(value: str | None) -> int | None:
 
 
 def _path_from_state(state: dict[str, Any]) -> tuple[str, str]:
-    rec = str(state.get("plan_recommendation") or "").strip().lower()
+    sentiment = state.get("sentiment_output") if isinstance(state.get("sentiment_output"), dict) else {}
+    rec = str(
+        state.get("plan_recommendation") or sentiment.get("plan_recommendation") or ""
+    ).strip().lower()
+    agent = str(state.get("recommended_agent") or sentiment.get("recommended_agent") or "").strip()
     mode = str(state.get("execution_mode") or "agentic").strip().lower()
-    if rec == "fast_path" or mode == "fast_fallback":
-        return "fast_path", "Fast path"
+
+    def _agent_label(name: str) -> str:
+        return name.replace("_agent", "").replace("_", " ").strip().title() or name
+
+    if rec == "fast_path" or agent == "fast_agent" or mode == "fast_fallback":
+        if agent and agent != "fast_agent":
+            return "fast_path", f"Fast · {_agent_label(agent)}"
+        return "fast_path", "Fast · Fast" if agent == "fast_agent" else "Fast path"
+    if rec == "agentic_path" and agent:
+        return "agentic_path", f"Deep · {_agent_label(agent)}"
     if rec == "agentic_path":
         return "agentic_path", "Agentic path"
     if mode == "fast_fallback":
@@ -116,7 +128,10 @@ def list_item_telemetry(
     updated_at: str | None = None,
 ) -> dict[str, Any]:
     """Compact telemetry fields embedded in ``GET /api/runs`` list rows."""
+    state = state if isinstance(state, dict) else {}
     full = build_run_telemetry(state, status=status, updated_at=updated_at)
+    sentiment = state.get("sentiment_output") if isinstance(state.get("sentiment_output"), dict) else {}
+    recommended = str(state.get("recommended_agent") or sentiment.get("recommended_agent") or "").strip()
     return {
         "tokens_used": full["tokens_used"],
         "max_tokens_total": full["max_tokens_total"],
@@ -127,4 +142,7 @@ def list_item_telemetry(
         "path_label": full["path_label"],
         "circuit_breaker_triggered": full["circuit_breaker_triggered"],
         "bar_level": full["bar_level"],
+        "demo_ticket": state.get("demo_ticket"),
+        "demo_label": state.get("demo_label"),
+        "recommended_agent": recommended or None,
     }

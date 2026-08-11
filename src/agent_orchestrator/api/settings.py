@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     cookie_secure: bool = False  # set True behind HTTPS
 
     # Rate limits (SlowAPI strings)
-    rate_limit_runs: str = "5/hour"
+    rate_limit_runs: str = "30/hour"
     rate_limit_login: str = "10/minute"
     rate_limit_mutate: str = "30/minute"
 

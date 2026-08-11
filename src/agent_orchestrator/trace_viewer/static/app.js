@@ -28,6 +28,27 @@ const PIPELINE_NODES = {
 /** Workflows on the landing picker / composer (API may still register others). */
 const UI_VISIBLE_WORKFLOWS = ["support_resolution"];
 
+/** One-click interview demo tickets (support workflow). */
+const DEMO_TICKETS = {
+  simple_faq: {
+    label: "Simple FAQ",
+    message:
+      "Hi — what's your refund policy for annual Pro plans? I'm comparing options before I buy.",
+  },
+  angry_billing: {
+    label: "Angry billing",
+    message:
+      "I've been charged TWICE for Pro this month — order #48291. This is unacceptable. I want a refund NOW.",
+  },
+  technical_bug: {
+    label: "Technical bug",
+    message:
+      "Your API returns 500 on POST /v1/webhooks since yesterday. Our production integration is broken. Error id: wh_9f2a.",
+  },
+};
+
+let pendingDemoTicket = null;
+
 function isWorkflowVisibleInUi(workflowId) {
   return UI_VISIBLE_WORKFLOWS.includes(workflowId);
 }
@@ -121,11 +142,11 @@ const USER_STAGES = {
     { id: "verify", label: "Verify", icon: "✅", nodes: ["critic", "human_approve", "deliver"] },
   ],
   support_resolution: [
-    { id: "search", label: "Search", icon: "🔍", nodes: ["knowledge_lookup"] },
-    { id: "analyze", label: "Analyze", icon: "🧠", nodes: ["frontline", "sentiment"] },
+    { id: "search", label: "Knowledge", icon: "🔍", nodes: ["knowledge_lookup"] },
+    { id: "analyze", label: "Triage & route", icon: "🧠", nodes: ["frontline", "sentiment"] },
     {
       id: "draft",
-      label: "Draft",
+      label: "Specialist",
       icon: "✍️",
       nodes: [
         "fast_agent",
@@ -156,6 +177,25 @@ const STATUS_LABELS = {
 };
 
 let selectedRunId = null;
+let compareModeActive = false;
+let comparePanelsBuilt = false;
+
+const COMPARE_SLOT_IDS = ["left", "right"];
+const COMPARE_SLOT_PRESETS = {
+  left: { title: "Ticket A", demoId: "simple_faq", tokens: 4000 },
+  right: { title: "Ticket B", demoId: "angry_billing", tokens: 4000 },
+};
+const compareSlots = {
+  left: { runId: null, pollTimer: null },
+  right: { runId: null, pollTimer: null },
+};
+
+const TOKEN_BUDGET_OPTIONS = [
+  { value: 4000, label: "4k · quick reply" },
+  { value: 8000, label: "8k · balanced" },
+  { value: 15000, label: "15k · deep work" },
+  { value: 25000, label: "25k · heavy run" },
+];
 /** @type {Map<string, boolean>} user open/closed prefs for agent cards across poll refreshes */
 const agentCardOpenPrefs = new Map();
 /** @type {string|null} workflow chosen on the landing picker before composer shows */
@@ -185,7 +225,10 @@ const runPresentation = {
   plannedQueue: [],
 };
 let handlePlanReadyBusy = null;
+let handleRoutingReadyBusy = null;
 let agentRevealGeneration = 0;
+/** @type {Set<string>} HITL sessions where the user already clicked approve/revise */
+const hitlDecisionSubmittedFor = new Set();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -479,6 +522,14 @@ let workspaceView = null;
 const workspaceViewPrefs = new Map();
 
 const USD_PER_TOKEN_FALLBACK = 0.00000645;
+const TOKEN_BUDGET_HINTS = {
+  4000: "4k is best for short support replies and quick answers.",
+  8000: "8k balances depth and speed for most tasks.",
+  15000: "15k allows deeper research, tool use, and debate loops.",
+  25000: "25k is for long reports or complex multi-step work.",
+};
+const TOKEN_USAGE_HELP =
+  "How much of your token limit the agents have used on this run. Near the limit, the planner may switch to a faster, cheaper path.";
 
 async function api(path, options = {}) {
   const { headers: extraHeaders, ...rest } = options;
@@ -491,15 +542,49 @@ async function api(path, options = {}) {
     window.location.href = "/login";
     throw new Error("Authentication required");
   }
+  const text = await res.text();
   if (res.status === 429) {
-    const text = await res.text();
-    throw new Error(text || "Rate limit exceeded — try again later.");
+    throw new Error(parseApiErrorMessage(text, res.status));
   }
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || res.statusText);
+    throw new Error(parseApiErrorMessage(text, res.status));
   }
-  return res.json();
+  return text ? JSON.parse(text) : {};
+}
+
+function parseApiErrorMessage(text, status) {
+  const raw = String(text || "").trim();
+  if (!raw) {
+    return status === 429
+      ? "Too many runs started — please wait a few minutes, then try again."
+      : "Request failed.";
+  }
+  try {
+    const body = JSON.parse(raw);
+    const msg =
+      (typeof body.error === "string" && body.error) ||
+      (typeof body.message === "string" && body.message) ||
+      (typeof body.detail === "string" && body.detail);
+    if (msg) {
+      if (/rate limit exceeded/i.test(msg)) {
+        return "Too many runs started — wait a few minutes or raise RATE_LIMIT_RUNS in .env, then restart the server.";
+      }
+      return msg;
+    }
+  } catch {
+    /* not JSON */
+  }
+  if (/rate limit exceeded/i.test(raw)) {
+    return "Too many runs started — wait a few minutes or raise RATE_LIMIT_RUNS in .env, then restart the server.";
+  }
+  return raw.length > 180 ? `${raw.slice(0, 177)}…` : raw;
+}
+
+function showCompareSlotError(panel, message) {
+  const results = panel?.querySelector(".ticket-compare-results");
+  if (!results) return;
+  results.classList.remove("ticket-compare-results--idle");
+  results.innerHTML = `<p class="ticket-compare-error">${esc(message)}</p>`;
 }
 
 function newIdempotencyKey() {
@@ -836,8 +921,9 @@ async function deleteHistoryRun(runId) {
 }
 
 async function refreshRuns() {
-  const data = await api("/api/runs");
+  const data = await api("/api/runs?limit=20");
   historyRunsCache = data.runs || [];
+  renderDemoComparePanel();
   const list = document.getElementById("run-list");
   list.innerHTML = "";
   const singleWorkflow = UI_VISIBLE_WORKFLOWS.length === 1;
@@ -860,6 +946,11 @@ async function refreshRuns() {
 
     const metaParts = [when];
     if (!singleWorkflow && run.graph_label) metaParts.push(run.graph_label);
+    if (run.status === "COMPLETED" && run.path_label) metaParts.push(run.path_label);
+    if (run.status === "COMPLETED" && run.tokens_used) {
+      metaParts.push(`${formatTokenCount(run.tokens_used)} tok`);
+    }
+    if (run.demo_label) metaParts.unshift(run.demo_label);
     const metaText = metaParts.filter(Boolean).join(" · ");
 
     const statusHtml =
@@ -912,6 +1003,498 @@ async function refreshRuns() {
   }
 }
 
+function compareRunsForDemoPanel() {
+  const support = historyRunsCache.filter(
+    (r) =>
+      r.graph_name === "support_resolution" &&
+      r.status === "COMPLETED" &&
+      Number(r.tokens_used || 0) > 0
+  );
+  if (support.length < 2) return null;
+
+  const byDemo = (id) => support.find((r) => r.demo_ticket === id);
+
+  const faq = byDemo("simple_faq");
+  const billing = byDemo("angry_billing");
+  const tech = byDemo("technical_bug");
+
+  if (faq && billing) return [faq, billing];
+  if (faq && tech) return [faq, tech];
+  if (billing && tech) return [billing, tech];
+
+  const sorted = [...support].sort(
+    (a, b) => Date.parse(b.updated_at || b.created_at || "") - Date.parse(a.updated_at || a.created_at || "")
+  );
+  for (let i = 0; i < sorted.length; i += 1) {
+    for (let j = i + 1; j < sorted.length; j += 1) {
+      const a = sorted[i];
+      const b = sorted[j];
+      if (a.path !== b.path || a.recommended_agent !== b.recommended_agent) {
+        return [a, b];
+      }
+    }
+  }
+  return sorted.length >= 2 ? [sorted[0], sorted[1]] : null;
+}
+
+function agentsUsedInRun(run) {
+  const seen = new Set();
+  const out = [];
+  for (const ev of traceEventsForRun(run)) {
+    if (!["success", "ok"].includes(ev.outcome)) continue;
+    if (seen.has(ev.node_name)) continue;
+    seen.add(ev.node_name);
+    out.push(ev.node_name);
+  }
+  return out;
+}
+
+function comparePanelReplyPreview(run) {
+  const state = run.state || {};
+  const text =
+    state.final_reply ||
+    state.draft_reply ||
+    state.final_report ||
+    state.report ||
+    "";
+  const trimmed = String(text || "").trim();
+  if (!trimmed) {
+    return run.status === "COMPLETED"
+      ? "No reply text recorded."
+      : "Run still in progress…";
+  }
+  return trimmed.length > 420 ? `${trimmed.slice(0, 417)}…` : trimmed;
+}
+
+function compareTokenSelectHtml(selected) {
+  return TOKEN_BUDGET_OPTIONS.map(
+    (o) =>
+      `<option value="${o.value}"${Number(selected) === o.value ? " selected" : ""}>${esc(o.label)}</option>`
+  ).join("");
+}
+
+function buildCompareRunPayload(message, tokenLimit) {
+  const firstLine = message.split(/\r?\n/).find((l) => l.trim()) || message;
+  const subject = firstLine.trim().slice(0, 120);
+  return {
+    graph: "support_resolution",
+    subject,
+    message,
+    customer_name: "Customer",
+    source: "manual",
+    config_override: {
+      budget: { max_tokens_total: Math.min(Math.max(tokenLimit, 1000), 50000) },
+    },
+  };
+}
+
+function compareRunMetrics(run) {
+  const tel = telemetryFromRun(run);
+  const routing = supportRoutingFromState(run.state || {});
+  let specialist = "—";
+  if (routing.escalate) specialist = "Human review";
+  else if (routing.recommended_agent) specialist = agentDisplayName(routing.recommended_agent);
+  return {
+    path: tel.path_label || "—",
+    specialist,
+    tokens: formatTokenCount(tel.tokens_used || 0),
+    cost: formatCostUsd(tel.estimated_cost_usd),
+  };
+}
+
+function comparePanelShellHtml(slotId) {
+  const preset = COMPARE_SLOT_PRESETS[slotId];
+  return `
+    <article class="ticket-compare-panel" data-compare-slot="${esc(slotId)}">
+      <header class="ticket-compare-panel-head">
+        <div>
+          <h3>${esc(preset.title)}</h3>
+          <p class="muted ticket-compare-panel-sub">Edit the message or keep the sample</p>
+        </div>
+        <span class="pill ticket-compare-status" data-status="idle">Ready</span>
+      </header>
+      <div class="ticket-compare-compose">
+        <textarea
+          class="ticket-compare-input"
+          rows="4"
+          maxlength="5000"
+          placeholder="Paste a customer message…"
+        ></textarea>
+        <div class="ticket-compare-controls">
+          <label class="ticket-compare-budget-wrap">
+            <span class="ticket-compare-budget-label">Token limit</span>
+            <select class="ticket-compare-budget">${compareTokenSelectHtml(preset.tokens)}</select>
+          </label>
+          <button type="button" class="ticket-compare-run-btn" data-slot="${esc(slotId)}">Run</button>
+        </div>
+      </div>
+      <div class="ticket-compare-results ticket-compare-results--idle">
+        <p class="muted ticket-compare-results-placeholder">Run this ticket to see path, specialist, agents, and reply.</p>
+      </div>
+    </article>`;
+}
+
+function compareResultsHtml(run) {
+  const metrics = compareRunMetrics(run);
+  const status = STATUS_LABELS[run.status] || run.status;
+  const agents = agentsUsedInRun(run);
+  const agentChips = agents.length
+    ? agents
+        .map(
+          (n) =>
+            `<span class="ticket-compare-agent-chip">${esc(agentDisplayName(n))}</span>`
+        )
+        .join("")
+    : `<span class="muted ticket-compare-agents-empty">Waiting for agents…</span>`;
+  const reply = comparePanelReplyPreview(run);
+  const openRun =
+    run.run_id && !["RUNNING", "RETRYING", "PENDING"].includes(run.status)
+      ? `<footer class="ticket-compare-panel-foot">
+          <button type="button" class="ghost ticket-compare-open-run" data-run-id="${esc(run.run_id)}">
+            Open full run →
+          </button>
+        </footer>`
+      : "";
+
+  return `
+    <dl class="ticket-compare-stats">
+      <div><dt>Path</dt><dd>${esc(metrics.path)}</dd></div>
+      <div><dt>Specialist</dt><dd>${esc(metrics.specialist)}</dd></div>
+      <div><dt>Tokens</dt><dd>${esc(metrics.tokens)}</dd></div>
+      <div><dt>Est. cost</dt><dd>${esc(metrics.cost)}</dd></div>
+    </dl>
+    <section class="ticket-compare-agents">
+      <p class="ticket-compare-section-label">Agents used</p>
+      <div class="ticket-compare-agent-list">${agentChips}</div>
+    </section>
+    <section class="ticket-compare-reply">
+      <p class="ticket-compare-section-label">Reply preview</p>
+      <div class="ticket-compare-reply-body">${esc(reply)}</div>
+    </section>
+    ${openRun}`;
+}
+
+function setCompareSlotStatus(slotId, run) {
+  const panel = document.querySelector(`[data-compare-slot="${slotId}"]`);
+  const pill = panel?.querySelector(".ticket-compare-status");
+  if (!pill) return;
+  if (!run) {
+    pill.textContent = "Ready";
+    pill.className = "pill ticket-compare-status";
+    return;
+  }
+  pill.textContent = STATUS_LABELS[run.status] || run.status;
+  pill.className = `pill ticket-compare-status ${run.status || ""}`;
+}
+
+function updateCompareSlotResults(slotId, run) {
+  const panel = document.querySelector(`[data-compare-slot="${slotId}"]`);
+  if (!panel) return;
+  const results = panel.querySelector(".ticket-compare-results");
+  if (!results) return;
+
+  setCompareSlotStatus(slotId, run);
+  results.classList.remove("ticket-compare-results--idle");
+  results.innerHTML = compareResultsHtml(run);
+
+  results.querySelector(".ticket-compare-open-run")?.addEventListener("click", (e) => {
+    const id = e.currentTarget.dataset.runId;
+    if (id) void openFullRunFromCompare(id);
+  });
+}
+
+function clearCompareSlotPoll(slotId) {
+  const slot = compareSlots[slotId];
+  if (!slot?.pollTimer) return;
+  clearInterval(slot.pollTimer);
+  slot.pollTimer = null;
+}
+
+function clearAllComparePolls() {
+  COMPARE_SLOT_IDS.forEach(clearCompareSlotPoll);
+}
+
+function startCompareSlotPolling(slotId) {
+  clearCompareSlotPoll(slotId);
+  compareSlots[slotId].pollTimer = setInterval(async () => {
+    const runId = compareSlots[slotId].runId;
+    if (!runId || !compareModeActive) return;
+    try {
+      const run = await api(`/api/runs/${runId}`);
+      updateCompareSlotResults(slotId, run);
+      if (!["RUNNING", "RETRYING", "PENDING"].includes(run.status)) {
+        clearCompareSlotPoll(slotId);
+        await refreshRuns();
+      }
+    } catch {
+      clearCompareSlotPoll(slotId);
+    }
+  }, 2000);
+}
+
+async function runCompareSlot(slotId) {
+  const panel = document.querySelector(`[data-compare-slot="${slotId}"]`);
+  if (!panel) return;
+  const message = (panel.querySelector(".ticket-compare-input")?.value || "").trim();
+  const tokenLimit = Number(panel.querySelector(".ticket-compare-budget")?.value || 4000);
+  const btn = panel.querySelector(".ticket-compare-run-btn");
+  if (message.length < 5) {
+    alert("Enter at least a short customer message.");
+    return;
+  }
+
+  clearCompareSlotPoll(slotId);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Running…";
+  }
+  setCompareSlotStatus(slotId, { status: "RUNNING" });
+
+  const results = panel.querySelector(".ticket-compare-results");
+  if (results) {
+    results.classList.remove("ticket-compare-results--idle");
+    results.innerHTML = `<p class="muted ticket-compare-results-placeholder">Agents working…</p>`;
+  }
+
+  try {
+    const payload = buildCompareRunPayload(message, tokenLimit);
+    const data = await api("/api/runs", {
+      method: "POST",
+      headers: { "Idempotency-Key": newIdempotencyKey() },
+      body: JSON.stringify(payload),
+    });
+    compareSlots[slotId].runId = data.run_id;
+    const run = await api(`/api/runs/${data.run_id}`);
+    updateCompareSlotResults(slotId, run);
+    startCompareSlotPolling(slotId);
+    await refreshRuns();
+  } catch (err) {
+    setCompareSlotStatus(slotId, null);
+    showCompareSlotError(panel, err?.message || "Run failed.");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Run";
+    }
+  }
+}
+
+function wireComparePanelEvents() {
+  document.getElementById("ticket-compare-panels")?.addEventListener("click", (e) => {
+    const runBtn = e.target.closest(".ticket-compare-run-btn");
+    if (runBtn?.dataset.slot) {
+      void runCompareSlot(runBtn.dataset.slot);
+    }
+  });
+}
+
+function initTicketComparePanels() {
+  const panels = document.getElementById("ticket-compare-panels");
+  if (!panels) return;
+
+  if (!comparePanelsBuilt) {
+    panels.innerHTML = COMPARE_SLOT_IDS.map((id) => comparePanelShellHtml(id)).join("");
+    COMPARE_SLOT_IDS.forEach((id) => {
+      const preset = COMPARE_SLOT_PRESETS[id];
+      const demo = DEMO_TICKETS[preset.demoId];
+      const panel = document.querySelector(`[data-compare-slot="${id}"]`);
+      const input = panel?.querySelector(".ticket-compare-input");
+      if (input && demo?.message) input.value = demo.message;
+    });
+    wireComparePanelEvents();
+    comparePanelsBuilt = true;
+  }
+
+  panels.classList.remove("hidden");
+}
+
+function renderDemoComparePanel() {
+  /* Compare is interactive on the main page — no sidebar refresh needed. */
+}
+
+function setCompareMode(active) {
+  compareModeActive = active;
+  const main = document.querySelector(".chat-main");
+  const view = document.getElementById("ticket-compare-view");
+  const form = document.getElementById("start-form");
+  main?.classList.toggle("compare-mode", active);
+  view?.classList.toggle("hidden", !active);
+
+  if (active) {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    disconnectLiveStream();
+    form?.classList.add("composer-tucked");
+    document.getElementById("empty-state")?.classList.add("hidden");
+    document.getElementById("main-chat-feed")?.classList.add("hidden");
+    document.getElementById("simple-progress")?.classList.add("hidden");
+    document.getElementById("team-orchestration")?.classList.add("hidden");
+    document.getElementById("view-switcher")?.classList.add("hidden");
+    document.getElementById("right-panel")?.classList.add("hidden");
+    document.querySelector(".chat-app")?.classList.remove("has-sources", "view-report", "view-activity");
+  } else {
+    clearAllComparePolls();
+    COMPARE_SLOT_IDS.forEach((id) => {
+      compareSlots[id].runId = null;
+    });
+    view?.classList.add("hidden");
+  }
+}
+
+async function openTicketCompare() {
+  if (!selectedWorkflow && UI_VISIBLE_WORKFLOWS.length === 1) {
+    selectWorkflow("support_resolution");
+  }
+  setCompareMode(true);
+  initTicketComparePanels();
+}
+
+function closeTicketCompare() {
+  setCompareMode(false);
+  if (selectedRunId) {
+    void selectRun(selectedRunId);
+  } else {
+    showEmptyState(true);
+    if (selectedWorkflow) {
+      document.getElementById("workflow-picker")?.classList.add("hidden");
+      document.getElementById("compose-hero")?.classList.remove("hidden");
+      document.getElementById("start-form")?.classList.remove("composer-awaiting");
+      syncDemoTicketChips();
+    }
+  }
+}
+
+async function openFullRunFromCompare(runId) {
+  setCompareMode(false);
+  await selectRun(runId);
+  setWorkspaceView("activity", { persist: true, status: "COMPLETED" });
+}
+
+function syncDemoTicketChips() {
+  const section = document.getElementById("composer-demo-section");
+  const compareBtn = document.getElementById("open-ticket-compare-btn");
+  const pipeline = document.getElementById("pipeline")?.value || "support_resolution";
+  const tucked = document.getElementById("start-form")?.classList.contains("composer-tucked");
+  const hide = pipeline !== "support_resolution" || tucked || compareModeActive;
+  section?.classList.toggle("hidden", hide);
+  compareBtn?.classList.toggle("hidden", hide);
+}
+
+async function runDemoTicket(demoId) {
+  const ticket = DEMO_TICKETS[demoId];
+  if (!ticket) return;
+
+  if (selectedRunId) {
+    document.getElementById("new-task-btn")?.click();
+    await sleep(120);
+  }
+
+  selectWorkflow("support_resolution");
+
+  const input = document.getElementById("composer-input");
+  if (input) {
+    input.value = ticket.message;
+    input.style.height = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  pendingDemoTicket = { id: demoId, label: ticket.label };
+
+  document.querySelectorAll(".demo-ticket-chip").forEach((btn) => {
+    btn.disabled = true;
+    btn.classList.add("loading");
+  });
+
+  try {
+    await startSupportRunFromComposer();
+  } catch (err) {
+    alert(err?.message || "Could not start demo run. Is the server running?");
+  } finally {
+    document.querySelectorAll(".demo-ticket-chip").forEach((btn) => {
+      btn.disabled = false;
+      btn.classList.remove("loading");
+    });
+  }
+}
+
+async function startSupportRunFromComposer() {
+  const pipeline = document.getElementById("pipeline")?.value || "support_resolution";
+  const input = document.getElementById("composer-input");
+  const text = (input?.value || "").trim();
+  if (text.length < 5) {
+    throw new Error("Message too short.");
+  }
+  const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || text;
+  const subject = firstLine.trim().slice(0, 120);
+  const payload = {
+    graph: "support_resolution",
+    subject,
+    message: text,
+    customer_name: document.getElementById("customer-name")?.value.trim() || "Customer",
+    source: "manual",
+  };
+  if (pendingDemoTicket) {
+    payload.demo_ticket = pendingDemoTicket.id;
+    payload.demo_label = pendingDemoTicket.label;
+  }
+  const advanced = readAdvancedConfig(pipeline);
+  if (advanced.ui_preset) payload.ui_preset = advanced.ui_preset;
+  if (advanced.config_override) payload.config_override = advanced.config_override;
+
+  const data = await api("/api/runs", {
+    method: "POST",
+    headers: { "Idempotency-Key": newIdempotencyKey() },
+    body: JSON.stringify(payload),
+  });
+
+  if (input) {
+    input.value = "";
+    input.style.height = "";
+  }
+  pendingDemoTicket = null;
+
+  await refreshRuns();
+  resetRunPresentation(data.run_id);
+  runPresentation.eventCutoff = Infinity;
+  workspaceViewPrefs.delete(data.run_id);
+  await selectRun(data.run_id);
+  setWorkspaceView("activity", { persist: true, status: "PENDING" });
+}
+
+function nodeTokenDelta(run, nodeName) {
+  const hits = (run.trace || []).filter(
+    (t) => t.node_name === nodeName && ["success", "ok"].includes(t.outcome)
+  );
+  if (!hits.length) return null;
+  const ev = hits[hits.length - 1];
+  const diff = ev.state_diff || {};
+  const b = diff.budget;
+  if (b && typeof b === "object" && b.before != null && b.after != null) {
+    const before =
+      typeof b.before === "object" ? Number(b.before.tokens_used ?? 0) : Number(b.before ?? 0);
+    const after =
+      typeof b.after === "object" ? Number(b.after.tokens_used ?? 0) : Number(b.after ?? 0);
+    const delta = after - before;
+    if (delta > 0) return delta;
+  }
+  const inB = ev.input_snapshot?.budget;
+  const outB = ev.output_snapshot?.budget;
+  if (inB && outB) {
+    const delta = Number(outB.tokens_used ?? 0) - Number(inB.tokens_used ?? 0);
+    if (delta > 0) return delta;
+  }
+  return null;
+}
+
+function formatNodeTokenDelta(run, nodeName) {
+  if (pipelineStepStatus(run, nodeName) !== "done") return "";
+  const delta = nodeTokenDelta(run, nodeName);
+  if (delta == null || delta <= 0) return "";
+  return `+${formatTokenCount(delta)} tokens`;
+}
+
 function formatCostUsd(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return "$0.000";
@@ -935,6 +1518,219 @@ function formatTokenCount(n) {
   return Number(n || 0).toLocaleString("en-US");
 }
 
+function supportRoutingFromState(state) {
+  const s = state?.sentiment_output || {};
+  const agent = String(state?.recommended_agent || s.recommended_agent || state?.route_taken || "").trim();
+  const path = String(state?.plan_recommendation || s.plan_recommendation || "").toLowerCase();
+  return {
+    sentiment_label: String(s.sentiment_label || "").trim(),
+    urgency: String(s.urgency || state?.urgency || "").trim(),
+    complexity: String(s.complexity || state?.complexity || "").trim(),
+    frustrated: s.frustrated ?? state?.frustrated,
+    recommended_agent: agent,
+    plan_recommendation: path,
+    reason: String(s.reason || "").trim(),
+    escalate: state?.force_escalate === true || s.escalate === true,
+  };
+}
+
+function agentDisplayName(nodeName) {
+  const meta = AGENT_META[nodeName];
+  if (meta?.label) return meta.label;
+  return String(nodeName || "")
+    .replace(/_agent$/, "")
+    .replace(/_/g, " ")
+    .trim();
+}
+
+function buildSentimentStepReason(state) {
+  const routing = supportRoutingFromState(state);
+  if (!routing.recommended_agent && !routing.escalate) {
+    return AGENT_META.sentiment?.role || "";
+  }
+  if (routing.escalate) {
+    return routing.reason || "High-risk tone — escalating to a human before auto-reply.";
+  }
+  const agentLabel = agentDisplayName(routing.recommended_agent);
+  const pathHint = routing.plan_recommendation === "fast_path" ? "fast/cheap path" : "deep specialist path";
+  const signal = [
+    routing.sentiment_label ? `${routing.sentiment_label} tone` : "",
+    routing.complexity ? `${routing.complexity} complexity` : "",
+    state.intent ? `intent: ${state.intent}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return `Picked ${agentLabel} on ${pathHint}${signal ? ` (${signal})` : ""}${
+    routing.reason ? `. ${routing.reason}` : ""
+  }`;
+}
+
+function buildSpecialistStepReason(state, specialistNode) {
+  const routing = supportRoutingFromState(state);
+  const agentLabel = agentDisplayName(specialistNode);
+  const frontline = state.frontline_output || {};
+  const intent = String(state.intent || frontline.intent || "").trim();
+  const signals = [
+    intent ? `this looks like a ${intent} question` : "",
+    routing.sentiment_label ? `${routing.sentiment_label} customer tone` : "",
+    routing.complexity ? `${routing.complexity} complexity` : "",
+  ].filter(Boolean);
+  const because = routing.reason || `${agentLabel} handles this type of ticket`;
+  if (signals.length) {
+    return `Because ${signals.join(" & ")}, we routed here — ${because}`;
+  }
+  return `Because sentiment chose ${agentLabel} — ${because}`;
+}
+
+function supportRoutingReady(run) {
+  const routing = supportRoutingFromState(run?.state || {});
+  if (routing.escalate) return true;
+  return Boolean(routing.recommended_agent);
+}
+
+function supportPathLabel(routing) {
+  if (routing.escalate) return "Human escalate";
+  const agent = agentDisplayName(routing.recommended_agent);
+  if (routing.plan_recommendation === "fast_path") return agent ? `Fast · ${agent}` : "Fast path";
+  if (routing.plan_recommendation === "agentic_path") return agent ? `Deep · ${agent}` : "Deep path";
+  return agent ? `Routed · ${agent}` : "Routing…";
+}
+
+function buildRoutingAnnounceParts(run) {
+  const routing = supportRoutingFromState(run?.state || {});
+  if (!supportRoutingReady(run)) return null;
+
+  if (routing.escalate) {
+    return {
+      intro: "Escalating to a human before any auto-reply.",
+      body: routing.reason || "High-risk tone needs a person first.",
+      agent: "human_escalate",
+      pathLabel: "Human escalate",
+    };
+  }
+
+  const agentLabel = agentDisplayName(routing.recommended_agent);
+  const isFast = routing.plan_recommendation === "fast_path";
+  const pathLabel = isFast ? "Fast path" : "Deep path";
+  const signal = [
+    routing.sentiment_label ? `${routing.sentiment_label} tone` : "",
+    routing.complexity ? `${routing.complexity} complexity` : "",
+    run?.state?.intent ? `intent: ${run.state.intent}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  return {
+    intro: `Sentiment router picked ${agentLabel} on the ${isFast ? "fast" : "deep"} path.`,
+    body: `${signal}${routing.reason ? `. ${routing.reason}` : ""}`,
+    agent: routing.recommended_agent,
+    pathLabel,
+  };
+}
+
+function routingAnnounceHtml(run) {
+  const parts = buildRoutingAnnounceParts(run);
+  if (!parts) return "";
+  const meta = AGENT_META[parts.agent] || { icon: "💬", label: agentDisplayName(parts.agent) };
+  const tail =
+    parts.pathLabel === "Fast path"
+      ? "Billing, Technical, and other deep specialists were skipped (~5× cheaper)."
+      : parts.pathLabel === "Human escalate"
+        ? "Auto specialists skipped — human review comes first."
+        : "Fast FAQ agent was skipped — this ticket needs a deep specialist.";
+  return `
+    <div class="chat-msg routing-announce" data-routing-announce="1">
+      <div class="chat-msg-header">
+        <span class="chat-msg-avatar" aria-hidden="true">${esc(meta.icon || "💬")}</span>
+        <span class="chat-msg-name">Team changed</span>
+        <span class="routing-path-badge">${esc(parts.pathLabel)}</span>
+      </div>
+      <p class="chat-msg-lead">${esc(parts.intro)}</p>
+      <p class="muted">${esc(parts.body)}</p>
+      <p class="routing-tail muted">${esc(tail)}</p>
+    </div>`;
+}
+
+const SUPPORT_ROSTER_DISPLAY = [
+  "fast_agent",
+  "billing_agent",
+  "technical_agent",
+  "account_agent",
+  "outage_agent",
+  "integration_agent",
+];
+
+function renderSpecialistRoster(run) {
+  const root = document.getElementById("specialist-roster");
+  const list = document.getElementById("specialist-roster-list");
+  const sub = document.getElementById("specialist-roster-sub");
+  if (!root || !list) return;
+
+  if (!selectedRunId || run?.graph_name !== "support_resolution") {
+    root.classList.add("hidden");
+    list.innerHTML = "";
+    return;
+  }
+
+  root.classList.remove("hidden");
+  const routing = supportRoutingFromState(run.state || {});
+  const chosen = resolveSupportSpecialistFromState(run.state || {});
+  const sentimentDone = (run.trace || []).some(
+    (t) => t.node_name === "sentiment" && ["success", "ok"].includes(t.outcome)
+  );
+
+  if (sub) {
+    if (!sentimentDone) {
+      sub.textContent = "Waiting for Sentiment — then one specialist runs, the rest are skipped.";
+    } else if (routing.escalate) {
+      sub.textContent = "Escalating to human — all auto specialists skipped.";
+    } else if (chosen) {
+      const pathHint =
+        routing.plan_recommendation === "fast_path"
+          ? "Fast path (~1× cost)"
+          : "Deep path (~5× cost vs fast)";
+      sub.textContent = `${supportPathLabel(routing)} · ${pathHint}`;
+    } else {
+      sub.textContent = "One agent handles this ticket — the rest are skipped to save cost.";
+    }
+  }
+
+  list.innerHTML = "";
+  SUPPORT_ROSTER_DISPLAY.forEach((node) => {
+    const meta = AGENT_META[node] || { icon: "•", label: node };
+    let status = "pending";
+    let statusLabel = "Waiting";
+    if (sentimentDone && routing.escalate) {
+      status = "skipped";
+      statusLabel = "Skipped";
+    } else if (sentimentDone && node === chosen) {
+      status = "chosen";
+      statusLabel = "Selected";
+    } else if (sentimentDone && chosen) {
+      status = "skipped";
+      statusLabel = "Skipped";
+    }
+
+    const li = document.createElement("li");
+    li.className = `roster-chip roster-chip--${status}`;
+    li.title =
+      status === "chosen"
+        ? routing.reason || "Chosen by sentiment router"
+        : status === "skipped"
+          ? "Not needed for this ticket — saves tokens"
+          : "Awaiting sentiment routing";
+    li.innerHTML = `
+      <span class="roster-chip-icon" aria-hidden="true">${esc(meta.icon || "•")}</span>
+      <span class="roster-chip-copy">
+        <span class="roster-chip-name">${esc(meta.label)}</span>
+        <span class="roster-chip-meta">${esc(meta.role || "")}</span>
+      </span>
+      <span class="roster-chip-badge">${esc(statusLabel)}</span>
+    `;
+    list.appendChild(li);
+  });
+}
+
 function telemetryFromRun(run) {
   const t = run?.telemetry;
   if (t && typeof t === "object") return t;
@@ -945,12 +1741,25 @@ function telemetryFromRun(run) {
   const ratio = tokens / max;
   const rate = Number(t?.usd_per_token) || USD_PER_TOKEN_FALLBACK;
   const cost = Number(run?.estimated_cost_usd);
-  const path =
+  let path =
     run?.path ||
     (String(state.plan_recommendation || "").toLowerCase() === "fast_path" ||
     state.execution_mode === "fast_fallback"
       ? "fast_path"
       : "agentic_path");
+  let path_label = run?.path_label || (path === "fast_path" ? "Fast path" : "Agentic path");
+
+  if (run?.graph_name === "support_resolution" && supportRoutingReady(run)) {
+    const routing = supportRoutingFromState(state);
+    if (routing.escalate) {
+      path = "agentic_path";
+      path_label = "Human escalate";
+    } else {
+      path = routing.plan_recommendation === "fast_path" ? "fast_path" : "agentic_path";
+      path_label = supportPathLabel(routing);
+    }
+  }
+
   return {
     tokens_used: tokens,
     max_tokens_total: max,
@@ -960,7 +1769,7 @@ function telemetryFromRun(run) {
     latency_ms: Number(run?.latency_ms ?? 0) || 0,
     latency_seconds: Number(run?.latency_seconds ?? 0) || 0,
     path,
-    path_label: run?.path_label || (path === "fast_path" ? "Fast path" : "Agentic path"),
+    path_label,
     circuit_breaker_triggered: !!(
       state.circuit_breaker_triggered || run?.circuit_breaker_triggered
     ),
@@ -969,18 +1778,46 @@ function telemetryFromRun(run) {
   };
 }
 
-function costSummaryLine(tel) {
+function costSummaryLine(tel, run) {
   const used = formatTokenCount(tel.tokens_used);
   const max = formatTokenCount(tel.max_tokens_total);
   const cost = formatCostUsd(tel.estimated_cost_usd);
   const lat = formatLatencyShort(tel.latency_ms);
-  return `${used} / ${max} tokens · ~${cost} · ${lat}`;
+  let line = `${used} / ${max} · ~${cost} · ${lat}`;
+  if (run?.graph_name === "support_resolution" && supportRoutingReady(run)) {
+    const routing = supportRoutingFromState(run.state || {});
+    const costHint =
+      routing.plan_recommendation === "fast_path"
+        ? " · fast path (~1×)"
+        : routing.escalate
+          ? " · human path"
+          : " · deep path (~5× vs fast)";
+    line += costHint;
+  }
+  return line;
+}
+
+function tokenUsageTooltip(tel) {
+  const pct = Math.round((tel.token_ratio || 0) * 100);
+  const level =
+    tel.bar_level === "red"
+      ? "Near limit — fast fallback may activate."
+      : tel.bar_level === "yellow"
+        ? "Approaching limit — planner may choose a faster path."
+        : "Within budget.";
+  return `${TOKEN_USAGE_HELP} ${level} (${pct}% of ${formatTokenCount(tel.max_tokens_total)} tokens).`;
 }
 
 function setPathBadge(el, tel) {
   if (!el) return;
   el.textContent = tel.path_label || "—";
   el.className = `path-badge ${tel.path || ""}`;
+  el.title =
+    tel.path === "fast_path"
+      ? "Fast path — cheap FAQ-style agent only"
+      : tel.path_label?.includes("Deep")
+        ? "Deep path — full specialist agent (~5× token cost vs fast)"
+        : tel.path_label || "Execution path";
 }
 
 function setTokenBar(el, tel) {
@@ -992,15 +1829,20 @@ function setTokenBar(el, tel) {
 
 function renderCostTelemetry(run) {
   const tel = telemetryFromRun(run);
-  const line = costSummaryLine(tel);
+  const line = costSummaryLine(tel, run);
+  const tooltip = tokenUsageTooltip(tel);
 
   const strip = document.getElementById("cost-strip");
   strip?.classList.remove("hidden");
+  if (strip) strip.title = tooltip;
+  document.getElementById("cost-strip-label")?.setAttribute("title", tooltip);
+  const track = document.getElementById("token-bar-track");
+  if (track) track.title = tooltip;
   setTokenBar(document.getElementById("token-bar"), tel);
   const stripText = document.getElementById("cost-strip-text");
   if (stripText) {
     stripText.textContent = line;
-    stripText.title = `Steps ${tel.steps_taken || 0}/${tel.max_agent_steps || 5}`;
+    stripText.title = `Steps ${tel.steps_taken || 0}/${tel.max_agent_steps || 5} · ${tooltip}`;
   }
   setPathBadge(document.getElementById("path-badge"), tel);
 
@@ -1389,11 +2231,14 @@ function buildSupportPipelineSteps(run) {
     nodes.map((node) => ({
       node,
       reason:
-        node === specialist
-          ? String(state.sentiment_output?.reason || AGENT_META[node]?.role || "")
-          : AGENT_META[node]?.role || "",
+        node === "sentiment"
+          ? buildSentimentStepReason(state)
+          : node === specialist
+            ? buildSpecialistStepReason(state, specialist)
+            : AGENT_META[node]?.role || "",
       fromPlanner: SUPPORT_SPECIALISTS.has(node),
       optional: node === "human_escalate",
+      routingDecision: node === "sentiment" || node === specialist,
     }))
   );
 }
@@ -2048,6 +2893,14 @@ function hitlAutoOpenKey(run) {
   return `${run.run_id}:${s.human_revision_count || 0}:${s.pending_human_revision ? 1 : 0}`;
 }
 
+function runNeedsReviewUi(run) {
+  if (!run || run.status !== "PAUSED") return false;
+  if (workspaceView === "report") return false;
+  if (!["human_approve", "human_escalate"].includes(run.current_node)) return false;
+  if (hitlDecisionSubmittedFor.has(hitlAutoOpenKey(run))) return false;
+  return true;
+}
+
 function chatHitlPromptHtml() {
   return `
     <div class="chat-hitl-prompt">
@@ -2139,7 +2992,7 @@ function appendChatMessage(el, run, ev, idx, events) {
   if (
     ev.outcome === "paused" &&
     ["human_approve", "human_escalate"].includes(nodeName) &&
-    run.status === "PAUSED" &&
+    runNeedsReviewUi(run) &&
     !presentationActive(run.run_id)
   ) {
     hitl = chatHitlPromptHtml();
@@ -2201,6 +3054,19 @@ function appendChatMessage(el, run, ev, idx, events) {
         }
       }
     }
+  }
+
+  // After sentiment completes, show how the team changed (support workflow).
+  if (
+    nodeName === "sentiment" &&
+    run.graph_name === "support_resolution" &&
+    ev.outcome !== "running" &&
+    ev.outcome !== "error" &&
+    supportRoutingReady(run) &&
+    (idx === events.length - 1 || events[idx + 1]?.node_name !== "sentiment") &&
+    !el.querySelector('[data-routing-announce="1"]')
+  ) {
+    el.insertAdjacentHTML("beforeend", routingAnnounceHtml(run));
   }
 
   if (idx < events.length - 1 && !shouldHideHandoffs()) {
@@ -2374,9 +3240,7 @@ function closeHitlModal() {
   const modal = document.getElementById("hitl-modal");
   modal.classList.add("hidden");
   document.body.classList.remove("modal-open");
-  if (lastStatus === "PAUSED") {
-    document.getElementById("paused-banner")?.classList.remove("hidden");
-  }
+  // Banner visibility is owned by renderHitl — do not re-show here (avoids flash after approve).
 }
 
 function renderHitl(run) {
@@ -2392,6 +3256,7 @@ function renderHitl(run) {
     state.final_report || state.final_reply || state.report || state.delivered;
 
   if (run.status === "COMPLETED" && hasFinal) {
+    hitlDecisionSubmittedFor.delete(hitlAutoOpenKey(run));
     if (lastStatus !== "COMPLETED") {
       workspaceViewPrefs.delete(run.run_id);
     }
@@ -2410,7 +3275,7 @@ function renderHitl(run) {
     }
   }
 
-  if (run.status === "PAUSED") {
+  if (runNeedsReviewUi(run)) {
     if (presentationActive(run.run_id)) {
       pausedBanner.classList.add("hidden");
       return;
@@ -2725,8 +3590,14 @@ function updateRunHeaderSubtitle(run) {
   }
   sub.classList.remove("hidden");
   if (run.graph_name === "support_resolution") {
+    const parts = buildRoutingAnnounceParts(run);
+    if (parts && supportRoutingReady(run)) {
+      const meta = AGENT_META[parts.agent] || { label: agentDisplayName(parts.agent) };
+      sub.textContent = `Team changed: ${parts.pathLabel} → ${meta.label}. ${parts.body}`;
+      return;
+    }
     sub.textContent =
-      "Cost-aware support: sentiment routes simple tickets to Fast (cheap) and complex ones to deep specialists, then Verifier.";
+      "Sentiment reads tone & complexity, then picks one specialist — the rest of the team is skipped.";
   } else {
     sub.textContent =
       "Planner chooses which specialists run; the pipeline below updates only after the plan is ready.";
@@ -2753,9 +3624,13 @@ function renderRunPipelineRail(run) {
   root.classList.remove("hidden");
 
   const state = run.state || {};
-  const rec = String(state.plan_recommendation || "").toLowerCase();
-  const path =
-    rec === "fast_path" ? "Fast path" : rec === "agentic_path" ? "Agentic path" : "Pipeline";
+  let path = "Pipeline";
+  if (run.graph_name === "support_resolution" && supportRoutingReady(run)) {
+    path = supportPathLabel(supportRoutingFromState(state));
+  } else {
+    const rec = String(state.plan_recommendation || "").toLowerCase();
+    path = rec === "fast_path" ? "Fast path" : rec === "agentic_path" ? "Agentic path" : "Pipeline";
+  }
   if (sub) {
     sub.textContent =
       run.status === "COMPLETED"
@@ -2775,12 +3650,14 @@ function renderRunPipelineRail(run) {
     li.tabIndex = 0;
     li.title = `Jump to ${meta.label} in the conversation`;
     const statusLabel = pipelineStepStatusLabel(status, step);
+    const tokenDelta = formatNodeTokenDelta(run, step.node);
+    const reasonText = step.reason || meta.role || "";
     li.innerHTML = `
       <span class="pipeline-order" aria-hidden="true">${idx + 1}</span>
       <span class="pipeline-icon" aria-hidden="true">${esc(meta.icon || "•")}</span>
       <span class="pipeline-copy">
-        <span class="pipeline-name">${esc(meta.label)}</span>
-        <span class="pipeline-reason">${esc(step.reason || meta.role || "")}</span>
+        <span class="pipeline-name">${esc(meta.label)}${tokenDelta ? ` <span class="pipeline-token-delta">${esc(tokenDelta)}</span>` : ""}</span>
+        <span class="pipeline-reason${step.routingDecision ? " pipeline-reason--routing" : ""}">${esc(reasonText)}</span>
       </span>
       <span class="pipeline-badge">${esc(statusLabel)}</span>
     `;
@@ -2795,6 +3672,7 @@ function renderRunPipelineRail(run) {
     list.appendChild(li);
   });
   renderTeamOrchestration(run);
+  renderSpecialistRoster(run);
 }
 
 function renderSources(run) {
@@ -2910,6 +3788,7 @@ function defaultWorkspaceView(status) {
 }
 
 function setWorkspaceView(view, { persist = true, status = null } = {}) {
+  if (compareModeActive) return;
   workspaceView = view === "activity" ? "activity" : "report";
   if (persist && selectedRunId) {
     workspaceViewPrefs.set(selectedRunId, workspaceView);
@@ -2979,6 +3858,7 @@ document.getElementById("view-switcher")?.addEventListener("click", (e) => {
 });
 
 async function selectRun(runId) {
+  if (compareModeActive) return;
   if (selectedRunId && selectedRunId !== runId) {
     resetRunPresentation(runId);
   }
@@ -3037,6 +3917,8 @@ async function selectRun(runId) {
   }
   applyRunLayout(run);
   lastStatus = run.status;
+  syncDemoTicketChips();
+  renderDemoComparePanel();
   document.getElementById("state-view").textContent = JSON.stringify(run.state, null, 2);
 
   if (pollTimer) clearInterval(pollTimer);
@@ -3056,54 +3938,45 @@ document.getElementById("start-form").addEventListener("submit", async (e) => {
   const pipeline = document.getElementById("pipeline").value || "support_resolution";
   const input = document.getElementById("composer-input");
   const text = (input?.value || "").trim();
-  let payload;
-  if (pipeline === "support_resolution") {
-    if (text.length < 5) {
-      alert("Paste the customer's message (at least a short sentence).");
+
+  try {
+    if (pipeline === "support_resolution") {
+      if (text.length < 5) {
+        alert("Paste the customer's message (at least a short sentence).");
+        return;
+      }
+      await startSupportRunFromComposer();
       return;
     }
-    // Derive a short subject from the first line / snippet — no separate subject field in UI.
-    const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || text;
-    const subject = firstLine.trim().slice(0, 120);
-    payload = {
-      graph: "support_resolution",
-      subject,
-      message: text,
-      customer_name: document.getElementById("customer-name").value.trim() || "Customer",
-      source: "manual",
-    };
-  } else {
+
     if (text.length < 2) {
       alert("Type what you want researched.");
       return;
     }
-    payload = {
+    const payload = {
       graph: "research_report",
       topic: text,
       report_type: document.getElementById("report-type").value || "general",
     };
+    const advanced = readAdvancedConfig(pipeline);
+    if (advanced.ui_preset) payload.ui_preset = advanced.ui_preset;
+    if (advanced.config_override) payload.config_override = advanced.config_override;
+    const data = await api("/api/runs", {
+      method: "POST",
+      headers: { "Idempotency-Key": newIdempotencyKey() },
+      body: JSON.stringify(payload),
+    });
+    input.value = "";
+    input.style.height = "";
+    await refreshRuns();
+    resetRunPresentation(data.run_id);
+    runPresentation.eventCutoff = -1;
+    workspaceViewPrefs.delete(data.run_id);
+    await selectRun(data.run_id);
+    setWorkspaceView("activity", { persist: true, status: "PENDING" });
+  } catch (err) {
+    alert(err?.message || "Could not start run. Check the server and try again.");
   }
-  const advanced = readAdvancedConfig(pipeline);
-  if (advanced.ui_preset) payload.ui_preset = advanced.ui_preset;
-  if (advanced.config_override) payload.config_override = advanced.config_override;
-  const data = await api("/api/runs", {
-    method: "POST",
-    headers: { "Idempotency-Key": newIdempotencyKey() },
-    body: JSON.stringify(payload),
-  });
-  input.value = "";
-  input.style.height = "";
-  // Keep Deep research / Human review / budget picks for the next run in this session.
-  // They only reset on New task / workflow picker (resetWorkflowPicker).
-  await refreshRuns();
-  resetRunPresentation(data.run_id);
-  // Research stages the feed (planner first). Support has no planner — show every
-  // agent card + thinking immediately or the feed stays empty forever.
-  runPresentation.eventCutoff =
-    pipeline === "research_report" ? -1 : Infinity;
-  workspaceViewPrefs.delete(data.run_id);
-  await selectRun(data.run_id);
-  setWorkspaceView("activity", { persist: true, status: "PENDING" });
 });
 
 // Composer behaves like a chat box: Enter sends, Shift+Enter is a newline.
@@ -3120,9 +3993,11 @@ composerInput?.addEventListener("input", () => {
 });
 
 function showEmptyState(show) {
+  if (compareModeActive) return;
   document.getElementById("empty-state")?.classList.toggle("hidden", !show);
+  // Legacy research plan board — real plan/routing lives in the chat feed + right rail.
+  document.getElementById("plan-board")?.classList.add("hidden");
   document.getElementById("simple-progress")?.classList.toggle("hidden", show);
-  document.getElementById("plan-board")?.classList.toggle("hidden", show);
   document.getElementById("main-chat-feed")?.classList.toggle("hidden", show);
   // Hero mode: top-aligned landing (workflow picker + composer).
   document.querySelector(".chat-main")?.classList.toggle("hero", show);
@@ -3157,6 +4032,7 @@ function showEmptyState(show) {
   } else {
     document.getElementById("start-form")?.classList.remove("composer-awaiting");
   }
+  syncDemoTicketChips();
 }
 
 function resetWorkflowPicker() {
@@ -3169,11 +4045,17 @@ function resetWorkflowPicker() {
   resetAdvancedToggles();
   applyWorkflowPickerVisibility();
 
+  if (!isComposeReady()) {
+    showWelcomePage();
+    return;
+  }
+
   if (UI_VISIBLE_WORKFLOWS.length === 1) {
     selectWorkflow(UI_VISIBLE_WORKFLOWS[0]);
     return;
   }
 
+  hideWelcomePage();
   document.getElementById("workflow-picker")?.classList.remove("hidden");
   document.getElementById("compose-hero")?.classList.add("hidden");
   document.getElementById("start-form")?.classList.add("composer-awaiting");
@@ -3184,6 +4066,7 @@ function resetWorkflowPicker() {
 function selectWorkflow(workflowId) {
   const sel = document.getElementById("pipeline");
   if (!sel) return;
+  hideWelcomePage();
   selectedWorkflow = workflowId;
   setSidebarLandingHidden(false);
   if ([...sel.options].some((o) => o.value === workflowId)) {
@@ -3210,7 +4093,7 @@ function selectWorkflow(workflowId) {
     if (desc) {
       desc.textContent =
         UI_VISIBLE_WORKFLOWS.length === 1
-          ? "Paste the ticket below — triage, routing, verification, and reply drafting run automatically."
+          ? "Try a demo or paste your own message — agents triage, route, and draft a reply."
           : "Describe the customer issue — agents will draft a policy-aware reply.";
     }
     if (detailTitle) detailTitle.textContent = "Customer support";
@@ -3273,6 +4156,9 @@ document.getElementById("resources-fold")?.addEventListener("toggle", (e) => {
 });
 
 document.getElementById("new-task-btn")?.addEventListener("click", () => {
+  compareModeActive = false;
+  document.querySelector(".chat-main")?.classList.remove("compare-mode");
+  document.getElementById("ticket-compare-view")?.classList.add("hidden");
   selectedRunId = null;
   agentCardOpenPrefs.clear();
   handlePlanReadyBusy = null;
@@ -3301,7 +4187,7 @@ function syncPipelineForm() {
   document.getElementById("report-type-wrap")?.classList.toggle("hidden", isSupport);
   if (composerInput) {
     composerInput.placeholder = isSupport
-      ? "Paste the customer's message — e.g. I've been charged twice for Pro, order #48291…"
+      ? "Type or paste any customer message — billing, bugs, refunds, FAQs…"
       : "Ask anything — e.g. Edge AI market for industrial IoT";
   }
 
@@ -3311,6 +4197,31 @@ function syncPipelineForm() {
     refreshKnowledge().catch(() => {});
   }
   syncAdvancedPanel(id);
+  syncDemoTicketChips();
+}
+
+function syncTokenBudgetHint() {
+  /* Help text lives in the questionnaire fieldsets. */
+}
+
+function syncRunQuestionnaireUI() {
+  const budgetSel = document.getElementById("token-budget-select");
+  const selectedTokens = String(budgetSel?.value || "4000");
+  document.querySelectorAll("#token-budget-options .run-q-option[data-tokens]").forEach((btn) => {
+    btn.classList.toggle("selected", btn.dataset.tokens === selectedTokens);
+  });
+
+  const forceOn = !!document.getElementById("force-human-toggle")?.checked;
+  const humanMode = forceOn ? "always" : "auto";
+  document.querySelectorAll("#human-review-options .run-q-option[data-human-review]").forEach((btn) => {
+    btn.classList.toggle("selected", btn.dataset.humanReview === humanMode);
+  });
+
+  const deepOn = !!document.getElementById("deep-research-toggle")?.checked;
+  const deepMode = deepOn ? "on" : "off";
+  document.querySelectorAll("#deep-research-options .run-q-option[data-deep-research]").forEach((btn) => {
+    btn.classList.toggle("selected", btn.dataset.deepResearch === deepMode);
+  });
 }
 
 function syncAdvancedPanel(workflowId) {
@@ -3324,11 +4235,13 @@ function syncAdvancedPanel(workflowId) {
   deepWrap?.classList.toggle("hidden", !isResearch);
   forceWrap?.classList.toggle("hidden", !isSupport);
   budgetWrap?.classList.toggle("hidden", !(isResearch || isSupport));
-  empty?.classList.add("hidden");
+  empty?.classList.toggle("hidden", isResearch || isSupport);
   if (budgetSel && !budgetSel.dataset.userSet) {
     budgetSel.value = isSupport ? "4000" : "8000";
   }
   updateAdvancedEstimates();
+  syncRunQuestionnaireUI();
+  syncTokenBudgetHint();
 }
 
 function resetAdvancedToggles() {
@@ -3343,20 +4256,18 @@ function resetAdvancedToggles() {
     budgetSel.value = pipeline === "support_resolution" ? "4000" : "8000";
   }
   updateAdvancedEstimates();
+  syncRunQuestionnaireUI();
+  syncTokenBudgetHint();
 }
 
 function updateAdvancedEstimates() {
   const deepOn = !!document.getElementById("deep-research-toggle")?.checked;
   const forceOn = !!document.getElementById("force-human-toggle")?.checked;
   const budgetSel = document.getElementById("token-budget-select");
-  const deepEst = document.getElementById("deep-research-estimate");
-  const forceEst = document.getElementById("force-human-estimate");
-  // Deep Research suggests 15k once — only if the user hasn't picked a budget yet.
   if (deepOn && budgetSel && !budgetSel.dataset.userSet) {
     budgetSel.value = "15000";
   }
-  if (deepEst) deepEst.textContent = deepOn ? "on" : "off";
-  if (forceEst) forceEst.textContent = forceOn ? "pause" : "auto";
+  syncRunQuestionnaireUI();
 }
 
 function readAdvancedConfig(pipeline) {
@@ -3403,13 +4314,43 @@ function readAdvancedConfig(pipeline) {
   return out;
 }
 
-document.getElementById("deep-research-toggle")?.addEventListener("change", updateAdvancedEstimates);
-document.getElementById("force-human-toggle")?.addEventListener("change", updateAdvancedEstimates);
+document.getElementById("token-budget-options")?.addEventListener("click", (e) => {
+  const btn = e.target.closest(".run-q-option[data-tokens]");
+  if (!btn) return;
+  const sel = document.getElementById("token-budget-select");
+  if (sel) {
+    sel.value = btn.dataset.tokens;
+    sel.dataset.userSet = "1";
+  }
+  syncRunQuestionnaireUI();
+});
+
 document.getElementById("token-budget-select")?.addEventListener("change", () => {
   const sel = document.getElementById("token-budget-select");
   if (sel) sel.dataset.userSet = "1";
   updateAdvancedEstimates();
 });
+
+document.getElementById("human-review-options")?.addEventListener("click", (e) => {
+  const btn = e.target.closest(".run-q-option[data-human-review]");
+  if (!btn) return;
+  const force = document.getElementById("force-human-toggle");
+  if (force) force.checked = btn.dataset.humanReview === "always";
+  syncRunQuestionnaireUI();
+  updateAdvancedEstimates();
+});
+
+document.getElementById("deep-research-options")?.addEventListener("click", (e) => {
+  const btn = e.target.closest(".run-q-option[data-deep-research]");
+  if (!btn) return;
+  const deep = document.getElementById("deep-research-toggle");
+  if (deep) deep.checked = btn.dataset.deepResearch === "on";
+  syncRunQuestionnaireUI();
+  updateAdvancedEstimates();
+});
+
+document.getElementById("deep-research-toggle")?.addEventListener("change", updateAdvancedEstimates);
+document.getElementById("force-human-toggle")?.addEventListener("change", updateAdvancedEstimates);
 
 async function loadPipelines() {
   const sel = document.getElementById("pipeline");
@@ -3585,7 +4526,18 @@ document.getElementById("view-final-btn")?.addEventListener("click", () => {
 
 async function submitHitlDecision(decision, comment) {
   if (!selectedRunId) return;
+
+  let openKey = `${selectedRunId}:0:0`;
+  try {
+    const run = await api(`/api/runs/${selectedRunId}`);
+    openKey = hitlAutoOpenKey(run);
+  } catch {
+    /* proceed with approve anyway */
+  }
+  hitlDecisionSubmittedFor.add(openKey);
+  document.getElementById("paused-banner")?.classList.add("hidden");
   closeHitlModal();
+
   await api(`/api/runs/${selectedRunId}/approve`, {
     method: "POST",
     body: JSON.stringify({ decision, comment: comment || "" }),
@@ -3679,6 +4631,84 @@ document.addEventListener("keydown", (e) => {
 refreshRuns().catch(console.error);
 setInterval(() => refreshRuns().catch(() => {}), 5000);
 
+document.getElementById("demo-ticket-chips")?.addEventListener("click", (e) => {
+  const chip = e.target.closest(".demo-ticket-chip");
+  if (!chip?.dataset.demo) return;
+  void runDemoTicket(chip.dataset.demo);
+});
+
+document.getElementById("open-ticket-compare-btn")?.addEventListener("click", () => {
+  void openTicketCompare();
+});
+
+document.getElementById("ticket-compare-close")?.addEventListener("click", () => {
+  closeTicketCompare();
+});
+
+const COMPOSE_READY_KEY = "ao_compose_ready";
+
+function isComposeReady() {
+  try {
+    return sessionStorage.getItem(COMPOSE_READY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function setComposeReady(ready) {
+  try {
+    if (ready) sessionStorage.setItem(COMPOSE_READY_KEY, "1");
+    else sessionStorage.removeItem(COMPOSE_READY_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function showWelcomePage() {
+  document.getElementById("welcome-page")?.classList.remove("hidden");
+  document.getElementById("workflow-picker")?.classList.add("hidden");
+  document.getElementById("compose-hero")?.classList.add("hidden");
+  document.getElementById("start-form")?.classList.add("composer-awaiting");
+  document.querySelector(".chat-app")?.classList.add("onboarding-welcome");
+  setSidebarLandingHidden(true);
+  hideSetupModal();
+}
+
+function hideWelcomePage() {
+  document.getElementById("welcome-page")?.classList.add("hidden");
+  document.querySelector(".chat-app")?.classList.remove("onboarding-welcome");
+}
+
+function showSetupModal() {
+  const modal = document.getElementById("setup-modal");
+  if (!modal) return;
+
+  const pipeline = document.getElementById("pipeline");
+  if (pipeline) pipeline.value = "support_resolution";
+  syncAdvancedPanel("support_resolution");
+
+  modal.classList.remove("hidden");
+  document.body.classList.add("setup-open");
+  document.getElementById("setup-continue-btn")?.focus();
+}
+
+function hideSetupModal() {
+  document.getElementById("setup-modal")?.classList.add("hidden");
+  document.body.classList.remove("setup-open");
+}
+
+function completeOnboarding() {
+  setComposeReady(true);
+  hideSetupModal();
+  hideWelcomePage();
+  selectWorkflow("support_resolution");
+  document.getElementById("start-form")?.classList.remove("composer-awaiting");
+  syncDemoTicketChips();
+}
+
+document.getElementById("welcome-start-btn")?.addEventListener("click", showSetupModal);
+document.getElementById("setup-continue-btn")?.addEventListener("click", completeOnboarding);
+
 const logoutBtn = document.getElementById("logout-btn");
 
 function setSidebarCollapsed(collapsed) {
@@ -3722,6 +4752,7 @@ try {
 }
 if (logoutBtn) {
   logoutBtn.addEventListener("click", async () => {
+    setComposeReady(false);
     await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
     window.location.href = "/login";
   });

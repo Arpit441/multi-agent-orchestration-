@@ -19,7 +19,7 @@ from agent_orchestrator.api.auth import (
 from agent_orchestrator.api.idempotency import fingerprint_payload
 from agent_orchestrator.api.metrics import build_run_metrics
 from agent_orchestrator.api.cache_util import cache_stats, cached_get, graph_meta_cache, health_cache
-from agent_orchestrator.api.rate_limit import limiter
+from agent_orchestrator.api.rate_limit import limiter, login_rate_limit, runs_rate_limit
 from agent_orchestrator.api import runners as runner_registry
 from agent_orchestrator.api.settings import get_settings
 from agent_orchestrator.api.telemetry import build_run_telemetry, list_item_telemetry
@@ -60,6 +60,9 @@ class StartRunRequest(BaseModel):
     config_override: dict[str, Any] | None = None
     # Dashboard Advanced presets: "deep_research" | "force_human_review"
     ui_preset: str | None = Field(default=None, max_length=64)
+    # Demo / interview tags (stored in run state for compare panel)
+    demo_ticket: str | None = Field(default=None, max_length=64)
+    demo_label: str | None = Field(default=None, max_length=120)
 
 
 class ApproveRequest(BaseModel):
@@ -137,7 +140,12 @@ def _build_state(body: StartRunRequest) -> dict[str, Any]:
         )
     except KeyError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return apply_config_to_state(state, config, source=source)
+    state = apply_config_to_state(state, config, source=source)
+    if body.demo_ticket:
+        state["demo_ticket"] = str(body.demo_ticket).strip()[:64]
+    if body.demo_label:
+        state["demo_label"] = str(body.demo_label).strip()[:120]
+    return state
 
 
 def _idempotency_key_from_request(request: Request, body: StartRunRequest) -> str | None:
@@ -276,7 +284,7 @@ async def auth_status(request: Request) -> dict[str, Any]:
 
 
 @public_router.post("/auth/login")
-@limiter.limit("10/minute")
+@limiter.limit(login_rate_limit)
 async def login(request: Request, body: LoginRequest, response: Response) -> dict[str, Any]:
     settings = get_settings()
     if not auth_enabled(settings):
@@ -297,7 +305,7 @@ async def logout(response: Response) -> dict[str, str]:
 
 
 @router.post("/runs")
-@limiter.limit("5/hour")
+@limiter.limit(runs_rate_limit)
 async def start_run(
     request: Request,
     body: StartRunRequest,
@@ -322,9 +330,9 @@ async def metrics(request: Request) -> dict[str, Any]:
 
 @router.get("/runs")
 @limiter.limit("60/minute")
-async def list_runs(request: Request, limit: int = 5) -> dict[str, Any]:
+async def list_runs(request: Request, limit: int = 20) -> dict[str, Any]:
     store = runner_registry.get_store()
-    limit = max(1, min(int(limit or 5), 5))
+    limit = max(1, min(int(limit or 20), 20))
     if hasattr(store, "list_runs"):
         runs = await store.list_runs(limit=limit)  # type: ignore[attr-defined]
     else:
