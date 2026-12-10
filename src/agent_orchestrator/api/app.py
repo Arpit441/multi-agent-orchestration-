@@ -9,13 +9,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
-from agent_orchestrator.api.auth import auth_enabled, is_authenticated
 from agent_orchestrator.api.rate_limit import limiter
 from agent_orchestrator.api.routes import public_router, router
 from agent_orchestrator.api import runners as runner_registry
@@ -42,6 +41,10 @@ def _asset_version() -> str:
     for name in ("index.html", "app.js", "styles.css"):
         path = STATIC_DIR / name
         if path.exists():
+            newest = max(newest, int(path.stat().st_mtime))
+    js_dir = STATIC_DIR / "js"
+    if js_dir.exists():
+        for path in js_dir.glob("*.js"):
             newest = max(newest, int(path.stat().st_mtime))
     return str(newest or int(os.environ.get("STATIC_ASSET_VERSION", "1")))
 
@@ -122,16 +125,11 @@ def create_app() -> FastAPI:
             return response
 
         @app.get("/login")
-        async def login_page() -> FileResponse:
-            return FileResponse(
-                STATIC_DIR / "login.html",
-                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-            )
+        async def login_page() -> RedirectResponse:
+            return RedirectResponse(url="/", status_code=302)
 
         @app.get("/", response_model=None)
         async def index(request: Request):
-            if auth_enabled(settings) and not is_authenticated(request, settings):
-                return RedirectResponse(url="/login", status_code=302)
             return HTMLResponse(
                 content=_render_index_html(),
                 headers={
@@ -143,15 +141,6 @@ def create_app() -> FastAPI:
 
     @app.on_event("startup")
     async def _startup() -> None:
-        if auth_enabled(settings):
-            if settings.session_secret in {"", "change-me-in-production"}:
-                print(
-                    "WARNING: Set SESSION_SECRET to a long random value for production auth."
-                )
-        else:
-            print(
-                "WARNING: APP_PASSWORD is empty — API/UI are open. Set APP_PASSWORD for public deploy."
-            )
 
         if hasattr(store, "prune_old_runs"):
             await store.prune_old_runs(keep=5)  # type: ignore[attr-defined]
@@ -172,6 +161,10 @@ def create_app() -> FastAPI:
                         note = "Interrupted — server restarted before the run finished."
                         run.error = f"{run.error} | {note}" if run.error else note
                         await store.save_run(run)
+
+        from agent_orchestrator.api.demo_seed import seed_demo_runs_if_empty
+
+        await seed_demo_runs_if_empty(store)
 
     return app
 

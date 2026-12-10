@@ -20,8 +20,9 @@ def _serializer(settings: Settings) -> URLSafeTimedSerializer:
 
 
 def auth_enabled(settings: Settings | None = None) -> bool:
-    settings = settings or get_settings()
-    return bool(settings.app_password.strip())
+    """Sign-in gate is disabled so visitors and interviewers have direct access."""
+    _ = settings
+    return False
 
 
 def create_session_token(settings: Settings) -> str:

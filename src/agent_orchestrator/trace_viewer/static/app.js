@@ -1,51 +1,34 @@
-const PIPELINE_NODES = {
-  research_report: [
-    "planner",
-    "knowledge_lookup",
-    "researcher",
-    "writer",
-    "source_guard",
-    "critic",
-    "human_approve",
-    "deliver",
-  ],
-  support_resolution: [
-    "knowledge_lookup",
-    "frontline",
-    "sentiment",
-    "fast_agent",
-    "technical_agent",
-    "billing_agent",
-    "account_agent",
-    "outage_agent",
-    "integration_agent",
-    "quality_critic",
-    "human_escalate",
-    "deliver",
-  ],
-};
-
-/** Workflows on the landing picker / composer (API may still register others). */
-const UI_VISIBLE_WORKFLOWS = ["support_resolution"];
-
-/** One-click interview demo tickets (support workflow). */
-const DEMO_TICKETS = {
-  simple_faq: {
-    label: "Simple FAQ",
-    message:
-      "Hi — what's your refund policy for annual Pro plans? I'm comparing options before I buy.",
-  },
-  angry_billing: {
-    label: "Angry billing",
-    message:
-      "I've been charged TWICE for Pro this month — order #48291. This is unacceptable. I want a refund NOW.",
-  },
-  technical_bug: {
-    label: "Technical bug",
-    message:
-      "Your API returns 500 on POST /v1/webhooks since yesterday. Our production integration is broken. Error id: wh_9f2a.",
-  },
-};
+import {
+  PIPELINE_NODES,
+  UI_VISIBLE_WORKFLOWS,
+  DEMO_TICKETS,
+  AGENT_META,
+  AGENT_TOOLS,
+  USER_STAGES,
+  STATUS_LABELS,
+  COMPARE_SLOT_IDS,
+  COMPARE_SLOT_PRESETS,
+  TOKEN_BUDGET_OPTIONS,
+  SYSTEM_TRACE_NODES,
+  USD_PER_TOKEN_FALLBACK,
+  TOKEN_BUDGET_HINTS,
+  TOKEN_USAGE_HELP,
+} from "./js/constants.js";
+import {
+  sleep,
+  api,
+  parseApiErrorMessage,
+  newIdempotencyKey,
+  fmtTime,
+  esc,
+  mdToHtml,
+  relativeTime,
+  slugify,
+  formatCostUsd,
+  formatLatencyShort,
+  formatTokenCount,
+} from "./js/utils.js";
+import { refreshKnowledge, bindKnowledgePanel } from "./js/knowledge.js";
 
 let pendingDemoTicket = null;
 
@@ -83,119 +66,15 @@ function applyWorkflowPickerVisibility() {
   }
 }
 
-/** Plain-language labels for the default UI. */
-const AGENT_META = {
-  planner: { icon: "🗺️", label: "Planner", role: "Budget-aware execution plan" },
-  knowledge_lookup: { icon: "🧠", label: "Knowledge", role: "Look up uploaded documents" },
-  researcher: { icon: "🧠", label: "Research", role: "ReAct search, browse, synthesize" },
-  web_search: { icon: "🔍", label: "Search", role: "Finds sources" },
-  writer: { icon: "✍️", label: "Writer", role: "Drafts the report" },
-  source_guard: { icon: "🛡️", label: "Source guard", role: "Keeps only verified links" },
-  critic: { icon: "✅", label: "Verifier", role: "Scores quality" },
-  fixer: { icon: "🔧", label: "Fixer", role: "Recovers from agent failures" },
-  human_approve: { icon: "👤", label: "You", role: "Human review (below threshold)" },
-  deliver: { icon: "📦", label: "Deliver", role: "Final answer" },
-  frontline: { icon: "🎫", label: "Frontline", role: "Classifies the ticket" },
-  sentiment: { icon: "💬", label: "Sentiment", role: "Tone + cost routing (fast vs deep)" },
-  faq_agent: { icon: "📘", label: "FAQ", role: "Legacy FAQ specialist (alias of Fast)" },
-  fast_agent: { icon: "⚡", label: "Fast", role: "Cheap path — FAQ / simple policy" },
-  technical_agent: { icon: "🛠️", label: "Technical", role: "Deep path — product troubleshooting" },
-  billing_agent: { icon: "💳", label: "Billing", role: "Deep path — refunds & invoices" },
-  account_agent: { icon: "🔑", label: "Account", role: "Deep path — login & access" },
-  outage_agent: { icon: "📉", label: "Outage", role: "Deep path — status / incidents" },
-  integration_agent: { icon: "🔌", label: "Integration", role: "Deep path — API / webhooks" },
-  quality_critic: { icon: "✅", label: "Verifier", role: "Checks reply quality" },
-  human_escalate: { icon: "👤", label: "You", role: "Human review before sending" },
-};
-
-const AGENT_TOOLS = {
-  planner: "Budget + path selection",
-  knowledge_lookup: "Knowledge base",
-  researcher: "search_web · browse_url · synthesize (max 3)",
-  web_search: "Web search",
-  writer: "Verified sources",
-  source_guard: "URL validation",
-  critic: "Quality rubric",
-  fixer: "Error recovery",
-  human_approve: "Human review",
-  deliver: "Delivery",
-  frontline: "Ticket context",
-  sentiment: "Sentiment + complexity router",
-  faq_agent: "Knowledge base",
-  fast_agent: "Policy / FAQ (cheap)",
-  technical_agent: "Knowledge base",
-  billing_agent: "Policy lookup",
-  account_agent: "Account policy",
-  outage_agent: "Status playbook",
-  integration_agent: "API playbook",
-  quality_critic: "Quality rubric",
-  human_escalate: "Human review",
-};
-
-/** High-level progress stages shown to everyone. */
-const USER_STAGES = {
-  research_report: [
-    { id: "plan", label: "Plan", icon: "🗺️", nodes: ["planner"] },
-    { id: "search", label: "Search", icon: "🔍", nodes: ["knowledge_lookup", "researcher"] },
-    { id: "analyze", label: "Analyze", icon: "🧠", nodes: ["researcher"] },
-    { id: "draft", label: "Draft", icon: "✍️", nodes: ["writer", "source_guard"] },
-    { id: "verify", label: "Verify", icon: "✅", nodes: ["critic", "human_approve", "deliver"] },
-  ],
-  support_resolution: [
-    { id: "search", label: "Knowledge", icon: "🔍", nodes: ["knowledge_lookup"] },
-    { id: "analyze", label: "Triage & route", icon: "🧠", nodes: ["frontline", "sentiment"] },
-    {
-      id: "draft",
-      label: "Specialist",
-      icon: "✍️",
-      nodes: [
-        "fast_agent",
-        "technical_agent",
-        "billing_agent",
-        "account_agent",
-        "outage_agent",
-        "integration_agent",
-        "faq_agent",
-      ],
-    },
-    {
-      id: "verify",
-      label: "Verify",
-      icon: "✅",
-      nodes: ["quality_critic", "human_escalate", "deliver"],
-    },
-  ],
-};
-
-const STATUS_LABELS = {
-  PENDING: "Starting",
-  RUNNING: "Working",
-  RETRYING: "Retrying",
-  PAUSED: "Needs review",
-  COMPLETED: "Done",
-  FAILED: "Failed",
-};
-
 let selectedRunId = null;
 let compareModeActive = false;
 let comparePanelsBuilt = false;
 
-const COMPARE_SLOT_IDS = ["left", "right"];
-const COMPARE_SLOT_PRESETS = {
-  left: { title: "Ticket A", demoId: "simple_faq", tokens: 4000 },
-  right: { title: "Ticket B", demoId: "angry_billing", tokens: 4000 },
-};
 const compareSlots = {
   left: { runId: null, pollTimer: null },
   right: { runId: null, pollTimer: null },
 };
 
-const TOKEN_BUDGET_OPTIONS = [
-  { value: 4000, label: "4k · quick reply" },
-  { value: 8000, label: "8k · balanced" },
-  { value: 15000, label: "15k · deep work" },
-  { value: 25000, label: "25k · heavy run" },
-];
 /** @type {Map<string, boolean>} user open/closed prefs for agent cards across poll refreshes */
 const agentCardOpenPrefs = new Map();
 /** @type {string|null} workflow chosen on the landing picker before composer shows */
@@ -207,8 +86,6 @@ let liveSource = null;
 let liveRunId = "";
 /** Accumulated live thinking text per node while SSE streams */
 const liveThinkingBuf = new Map();
-
-const SYSTEM_TRACE_NODES = new Set(["workflow_config", "circuit_breaker"]);
 
 /** Staged Activity feed: finish plan reveal, then show agents one-by-one. */
 const runPresentation = {
@@ -229,10 +106,6 @@ let handleRoutingReadyBusy = null;
 let agentRevealGeneration = 0;
 /** @type {Set<string>} HITL sessions where the user already clicked approve/revise */
 const hitlDecisionSubmittedFor = new Set();
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function traceEventsForRun(run) {
   return (run.trace || []).filter((ev) => !SYSTEM_TRACE_NODES.has(ev.node_name));
@@ -521,75 +394,11 @@ let workspaceView = null;
 /** Remember explicit user choice per run so polls don't fight the toggle. */
 const workspaceViewPrefs = new Map();
 
-const USD_PER_TOKEN_FALLBACK = 0.00000645;
-const TOKEN_BUDGET_HINTS = {
-  4000: "4k is best for short support replies and quick answers.",
-  8000: "8k balances depth and speed for most tasks.",
-  15000: "15k allows deeper research, tool use, and debate loops.",
-  25000: "25k is for long reports or complex multi-step work.",
-};
-const TOKEN_USAGE_HELP =
-  "How much of your token limit the agents have used on this run. Near the limit, the planner may switch to a faster, cheaper path.";
-
-async function api(path, options = {}) {
-  const { headers: extraHeaders, ...rest } = options;
-  const res = await fetch(path, {
-    credentials: "same-origin",
-    ...rest,
-    headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
-  });
-  if (res.status === 401) {
-    window.location.href = "/login";
-    throw new Error("Authentication required");
-  }
-  const text = await res.text();
-  if (res.status === 429) {
-    throw new Error(parseApiErrorMessage(text, res.status));
-  }
-  if (!res.ok) {
-    throw new Error(parseApiErrorMessage(text, res.status));
-  }
-  return text ? JSON.parse(text) : {};
-}
-
-function parseApiErrorMessage(text, status) {
-  const raw = String(text || "").trim();
-  if (!raw) {
-    return status === 429
-      ? "Too many runs started — please wait a few minutes, then try again."
-      : "Request failed.";
-  }
-  try {
-    const body = JSON.parse(raw);
-    const msg =
-      (typeof body.error === "string" && body.error) ||
-      (typeof body.message === "string" && body.message) ||
-      (typeof body.detail === "string" && body.detail);
-    if (msg) {
-      if (/rate limit exceeded/i.test(msg)) {
-        return "Too many runs started — wait a few minutes or raise RATE_LIMIT_RUNS in .env, then restart the server.";
-      }
-      return msg;
-    }
-  } catch {
-    /* not JSON */
-  }
-  if (/rate limit exceeded/i.test(raw)) {
-    return "Too many runs started — wait a few minutes or raise RATE_LIMIT_RUNS in .env, then restart the server.";
-  }
-  return raw.length > 180 ? `${raw.slice(0, 177)}…` : raw;
-}
-
 function showCompareSlotError(panel, message) {
   const results = panel?.querySelector(".ticket-compare-results");
   if (!results) return;
   results.classList.remove("ticket-compare-results--idle");
   results.innerHTML = `<p class="ticket-compare-error">${esc(message)}</p>`;
-}
-
-function newIdempotencyKey() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  return `idem-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 function disconnectLiveStream() {
@@ -839,51 +648,6 @@ function connectLiveStream(runId) {
       disconnectLiveStream();
     }
   };
-}
-
-function fmtTime(iso) {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleString();
-  } catch {
-    return iso;
-  }
-}
-
-function esc(s) {
-  const d = document.createElement("div");
-  d.textContent = s == null ? "" : String(s);
-  return d.innerHTML;
-}
-
-function mdToHtml(md) {
-  if (!md) return "";
-  if (window.marked) {
-    try {
-      return window.marked.parse(String(md));
-    } catch {
-      /* fall through */
-    }
-  }
-  return `<pre>${esc(md)}</pre>`;
-}
-
-function relativeTime(iso) {
-  if (!iso) return "";
-  try {
-    const then = new Date(iso).getTime();
-    if (Number.isNaN(then)) return "";
-    const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
-    if (seconds < 45) return "just now";
-    if (seconds < 90) return "1 min ago";
-    if (seconds < 3600) return `${Math.floor(seconds / 60)} mins ago`;
-    if (seconds < 5400) return "1 hour ago";
-    if (seconds < 86400) return `${Math.floor(seconds / 3600)} hours ago`;
-    if (seconds < 172800) return "1 day ago";
-    return `${Math.floor(seconds / 86400)} days ago`;
-  } catch {
-    return "";
-  }
 }
 
 function historyStatusLabel(status, error) {
@@ -1493,29 +1257,6 @@ function formatNodeTokenDelta(run, nodeName) {
   const delta = nodeTokenDelta(run, nodeName);
   if (delta == null || delta <= 0) return "";
   return `+${formatTokenCount(delta)} tokens`;
-}
-
-function formatCostUsd(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return "$0.000";
-  if (n < 0.001) return `$${n.toFixed(5)}`;
-  if (n < 0.01) return `$${n.toFixed(4)}`;
-  if (n < 1) return `$${n.toFixed(3)}`;
-  return `$${n.toFixed(2)}`;
-}
-
-function formatLatencyShort(ms) {
-  const n = Number(ms) || 0;
-  if (n < 1000) return `${Math.round(n)}ms`;
-  const secs = n / 1000;
-  if (secs < 60) return `${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s`;
-  const m = Math.floor(secs / 60);
-  const s = Math.round(secs % 60);
-  return `${m}m ${s}s`;
-}
-
-function formatTokenCount(n) {
-  return Number(n || 0).toLocaleString("en-US");
 }
 
 function supportRoutingFromState(state) {
@@ -4045,11 +3786,6 @@ function resetWorkflowPicker() {
   resetAdvancedToggles();
   applyWorkflowPickerVisibility();
 
-  if (!isComposeReady()) {
-    showWelcomePage();
-    return;
-  }
-
   if (UI_VISIBLE_WORKFLOWS.length === 1) {
     selectWorkflow(UI_VISIBLE_WORKFLOWS[0]);
     return;
@@ -4060,7 +3796,7 @@ function resetWorkflowPicker() {
   document.getElementById("compose-hero")?.classList.add("hidden");
   document.getElementById("start-form")?.classList.add("composer-awaiting");
   document.querySelector(".composer-pipeline-wrap")?.classList.remove("hidden");
-  setSidebarLandingHidden(true);
+  setSidebarLandingHidden(false);
 }
 
 function selectWorkflow(workflowId) {
@@ -4222,6 +3958,22 @@ function syncRunQuestionnaireUI() {
   document.querySelectorAll("#deep-research-options .run-q-option[data-deep-research]").forEach((btn) => {
     btn.classList.toggle("selected", btn.dataset.deepResearch === deepMode);
   });
+
+  const summary = document.getElementById("run-options-summary");
+  if (summary) {
+    const budgetOpt = TOKEN_BUDGET_OPTIONS.find((o) => String(o.value) === selectedTokens);
+    const budgetLabel = budgetOpt ? budgetOpt.label.replace(" · ", " ") : `${selectedTokens} tok`;
+    const pipeline = document.getElementById("pipeline")?.value || currentPipelineId;
+    const secondLabel =
+      pipeline === "research_report"
+        ? deepOn
+          ? "Deep research"
+          : "Standard report"
+        : forceOn
+          ? "Pause for review"
+          : "Auto-send";
+    summary.textContent = `Run options · ${budgetLabel} · ${secondLabel}`;
+  }
 }
 
 function syncAdvancedPanel(workflowId) {
@@ -4402,93 +4154,7 @@ async function loadReportTypes() {
 }
 loadReportTypes();
 
-async function refreshKnowledge() {
-  const list = document.getElementById("knowledge-list");
-  const status = document.getElementById("knowledge-status");
-  if (!list) return;
-  try {
-    const data = await api("/api/knowledge/documents");
-    const docs = data.documents || [];
-    status.textContent = docs.length
-      ? `${docs.length} document(s) available to agents`
-      : "No documents yet — upload a policy or FAQ to ground replies.";
-    list.innerHTML = "";
-    for (const d of docs) {
-      const li = document.createElement("li");
-      li.className = "knowledge-doc-item";
-      li.innerHTML = `
-        <div class="knowledge-doc-copy">
-          <strong class="knowledge-doc-name" title="${esc(d.filename)}">${esc(d.filename)}</strong>
-          <span class="knowledge-doc-meta">${esc(d.char_count)} chars · ${esc(d.chunk_count)} chunk${
-        d.chunk_count === 1 ? "" : "s"
-      }</span>
-        </div>`;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "ghost danger-text knowledge-doc-delete";
-      btn.textContent = "Delete";
-      btn.title = "Remove document";
-      btn.setAttribute("aria-label", `Delete ${d.filename}`);
-      btn.addEventListener("click", async () => {
-        await api(`/api/knowledge/documents/${d.doc_id}`, { method: "DELETE" });
-        await refreshKnowledge();
-      });
-      li.appendChild(btn);
-      list.appendChild(li);
-    }
-  } catch (err) {
-    status.textContent = String(err);
-  }
-}
-
-document.getElementById("knowledge-form")?.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const input = document.getElementById("knowledge-file");
-  const status = document.getElementById("knowledge-status");
-  const file = input?.files?.[0];
-  if (!file) {
-    status.textContent = "Choose a file first.";
-    return;
-  }
-  status.textContent = "Uploading…";
-  const body = new FormData();
-  body.append("file", file);
-  const res = await fetch("/api/knowledge/documents", {
-    method: "POST",
-    credentials: "same-origin",
-    body,
-  });
-  if (res.status === 401) {
-    window.location.href = "/login";
-    return;
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    status.textContent = data.detail || "Upload failed";
-    return;
-  }
-  input.value = "";
-  const fileLabel = document.getElementById("knowledge-file-name");
-  if (fileLabel) fileLabel.textContent = "No file selected";
-  status.textContent = `Uploaded ${data.document?.filename} (${data.document?.chunk_count} chunks)`;
-  await refreshKnowledge();
-});
-
-document.getElementById("knowledge-file")?.addEventListener("change", (e) => {
-  const file = e.target.files?.[0];
-  const label = document.getElementById("knowledge-file-name");
-  if (!label) return;
-  label.textContent = file ? file.name : "No file selected";
-  label.title = file ? file.name : "";
-});
-
-function slugify(s) {
-  return String(s || "report")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60) || "report";
-}
+bindKnowledgePanel();
 
 document.getElementById("download-md-btn")?.addEventListener("click", () => {
   if (!currentReportText) return;
@@ -4645,33 +4311,16 @@ document.getElementById("ticket-compare-close")?.addEventListener("click", () =>
   closeTicketCompare();
 });
 
-const COMPOSE_READY_KEY = "ao_compose_ready";
-
 function isComposeReady() {
-  try {
-    return sessionStorage.getItem(COMPOSE_READY_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return true;
 }
 
-function setComposeReady(ready) {
-  try {
-    if (ready) sessionStorage.setItem(COMPOSE_READY_KEY, "1");
-    else sessionStorage.removeItem(COMPOSE_READY_KEY);
-  } catch {
-    /* ignore */
-  }
+function setComposeReady() {
+  /* Onboarding gate removed so visitors land directly on the composer. */
 }
 
 function showWelcomePage() {
-  document.getElementById("welcome-page")?.classList.remove("hidden");
-  document.getElementById("workflow-picker")?.classList.add("hidden");
-  document.getElementById("compose-hero")?.classList.add("hidden");
-  document.getElementById("start-form")?.classList.add("composer-awaiting");
-  document.querySelector(".chat-app")?.classList.add("onboarding-welcome");
-  setSidebarLandingHidden(true);
-  hideSetupModal();
+  selectWorkflow(UI_VISIBLE_WORKFLOWS[0] || "support_resolution");
 }
 
 function hideWelcomePage() {
@@ -4680,16 +4329,7 @@ function hideWelcomePage() {
 }
 
 function showSetupModal() {
-  const modal = document.getElementById("setup-modal");
-  if (!modal) return;
-
-  const pipeline = document.getElementById("pipeline");
-  if (pipeline) pipeline.value = "support_resolution";
-  syncAdvancedPanel("support_resolution");
-
-  modal.classList.remove("hidden");
-  document.body.classList.add("setup-open");
-  document.getElementById("setup-continue-btn")?.focus();
+  document.getElementById("run-options-fold")?.setAttribute("open", "");
 }
 
 function hideSetupModal() {
@@ -4698,18 +4338,12 @@ function hideSetupModal() {
 }
 
 function completeOnboarding() {
-  setComposeReady(true);
   hideSetupModal();
   hideWelcomePage();
   selectWorkflow("support_resolution");
   document.getElementById("start-form")?.classList.remove("composer-awaiting");
   syncDemoTicketChips();
 }
-
-document.getElementById("welcome-start-btn")?.addEventListener("click", showSetupModal);
-document.getElementById("setup-continue-btn")?.addEventListener("click", completeOnboarding);
-
-const logoutBtn = document.getElementById("logout-btn");
 
 function setSidebarCollapsed(collapsed) {
   const app = document.querySelector(".chat-app");
@@ -4749,18 +4383,4 @@ try {
   }
 } catch {
   /* ignore */
-}
-if (logoutBtn) {
-  logoutBtn.addEventListener("click", async () => {
-    setComposeReady(false);
-    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
-    window.location.href = "/login";
-  });
-  // Hide logout when auth is disabled
-  fetch("/api/auth/status", { credentials: "same-origin" })
-    .then((r) => r.json())
-    .then((s) => {
-      if (!s.auth_required) logoutBtn.classList.add("hidden");
-    })
-    .catch(() => {});
 }

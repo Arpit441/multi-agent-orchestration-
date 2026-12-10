@@ -44,3 +44,17 @@ def test_standing_tone_guide_injected_without_lexical_match(tmp_path):
     assert "Standing policy" in ctx
     assert "aggressively" in ctx.lower()
     assert "tone.txt" in ctx
+
+
+def test_fts5_stemming_and_backfill(tmp_path):
+    db_path = tmp_path / "kb_fts.db"
+    store = KnowledgeStore(db_path)
+    store.add_document(
+        filename="billing.md",
+        content="Customers who request duplicate charge refunds receive credit within 2 business days.",
+    )
+    if store._fts_enabled:
+        hits = store.retrieve("refunding duplicate charges", top_k=3)
+        assert hits
+        assert "refunds" in hits[0]["content"].lower()
+

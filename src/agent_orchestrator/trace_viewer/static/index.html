@@ -46,8 +46,6 @@
         <p class="sidebar-label">Customer tickets</p>
         <ul id="run-list" class="run-list"></ul>
       </div>
-
-      <button id="logout-btn" class="sidebar-logout" type="button">Log out</button>
     </aside>
 
     <main class="chat-main">
@@ -123,60 +121,12 @@
             </div>
           </div>
 
-          <div id="welcome-page" class="welcome-page">
-            <div class="welcome-page-inner">
-              <header class="welcome-hero">
-                <div class="welcome-hero-badge" aria-hidden="true">
-                  <span class="welcome-icon">🤖</span>
-                  <span>Agent Orchestrator</span>
-                </div>
-                <p class="welcome-eyebrow">Welcome</p>
-                <h1 class="welcome-page-title">Multi-agent customer support</h1>
-                <p class="welcome-lead">
-                  Each ticket goes to one AI specialist — not the whole team — so replies stay focused and costs stay low.
-                </p>
-              </header>
-
-              <div class="welcome-steps-grid">
-                <article class="welcome-step-card">
-                  <span class="welcome-step-num" aria-hidden="true">1</span>
-                  <div class="welcome-step-body">
-                    <h2>What this is</h2>
-                    <p>
-                      A smart agent reads each customer message and picks the best-fit specialist — billing, technical, FAQ, and more. Only that agent drafts the reply; the others stay idle, so you don&apos;t pay for work you don&apos;t need.
-                    </p>
-                  </div>
-                </article>
-                <article class="welcome-step-card welcome-step-card--accent">
-                  <span class="welcome-step-num" aria-hidden="true">2</span>
-                  <div class="welcome-step-body">
-                    <h2>What to do</h2>
-                    <p>Try a demo below or paste your own ticket — then watch routing, the chosen specialist, and token usage update live.</p>
-                    <div class="welcome-demo-preview" aria-hidden="true">
-                      <span>Simple FAQ</span>
-                      <span>Angry billing</span>
-                      <span>Technical bug</span>
-                    </div>
-                  </div>
-                </article>
-              </div>
-
-              <div class="welcome-cta">
-                <button type="button" id="welcome-start-btn" class="welcome-start-btn">
-                  Start
-                  <span class="welcome-start-arrow" aria-hidden="true">→</span>
-                </button>
-                <p class="welcome-cta-hint">Quick setup — two questions, then you&apos;re ready to go.</p>
-              </div>
-            </div>
-          </div>
-
-          <div id="compose-hero" class="compose-hero hidden">
+          <div id="compose-hero" class="compose-hero">
             <button type="button" id="change-workflow-btn" class="ghost change-workflow hidden">← Change workflow</button>
-            <p id="compose-hero-eyebrow" class="workflow-eyebrow compose-hero-eyebrow">Get started</p>
+            <p id="compose-hero-eyebrow" class="workflow-eyebrow compose-hero-eyebrow">Multi-agent support</p>
             <h1 id="compose-hero-title" class="compose-hero-title">Customer support</h1>
             <p id="compose-hero-desc" class="muted compose-hero-desc">
-              Try a demo or paste your own message — agents triage, route, and draft a reply.
+              Try a one-click demo below or paste your own message — agents triage, route to one specialist, and track token budgets live.
             </p>
           </div>
         </div>
@@ -266,12 +216,12 @@
         </details>
       </div>
 
-      <form id="start-form" class="composer composer-awaiting">
+      <form id="start-form" class="composer">
         <div class="composer-stack">
           <div id="support-fields" class="composer-extra hidden">
             <input id="customer-name" maxlength="120" placeholder="Enter your name (optional)" />
           </div>
-          <div id="composer-demo-section" class="composer-demo-section hidden">
+          <div id="composer-demo-section" class="composer-demo-section">
             <div id="demo-ticket-chips" class="demo-ticket-chips" aria-label="Demo tickets">
               <span class="demo-ticket-kicker">Try demo</span>
               <button type="button" class="demo-ticket-chip" data-demo="simple_faq">Simple FAQ</button>
@@ -294,6 +244,70 @@
           <textarea id="composer-input" rows="3" placeholder="Ask anything — e.g. Edge AI market for industrial IoT" maxlength="5000"></textarea>
           <button type="submit" class="send-btn" title="Run agents">➤</button>
         </div>
+        <details id="run-options-fold" class="advanced-panel composer-run-options">
+          <summary id="run-options-summary">Run options · 4k quick reply · Auto-send</summary>
+          <div id="advanced-config" class="run-questionnaire composer-run-questionnaire" aria-label="Run options">
+            <fieldset id="adv-token-budget" class="run-question">
+              <legend class="run-question-title">Token budget</legend>
+              <div id="token-budget-options" class="run-q-options" role="radiogroup" aria-label="Token budget">
+                <button type="button" class="run-q-option" data-tokens="4000">
+                  <span class="run-q-option-title">4k · Quick reply</span>
+                  <span class="run-q-option-desc">Simple tickets &amp; fast FAQ</span>
+                </button>
+                <button type="button" class="run-q-option" data-tokens="8000">
+                  <span class="run-q-option-title">8k · Balanced</span>
+                  <span class="run-q-option-desc">Most support tickets</span>
+                </button>
+                <button type="button" class="run-q-option" data-tokens="15000">
+                  <span class="run-q-option-title">15k · Deep work</span>
+                  <span class="run-q-option-desc">Complex routing &amp; specialists</span>
+                </button>
+                <button type="button" class="run-q-option" data-tokens="25000">
+                  <span class="run-q-option-title">25k · Heavy run</span>
+                  <span class="run-q-option-desc">Long threads &amp; escalation</span>
+                </button>
+              </div>
+              <select id="token-budget-select" class="run-q-hidden-control" tabindex="-1" aria-hidden="true">
+                <option value="4000">4k · quick reply</option>
+                <option value="8000" selected>8k · balanced</option>
+                <option value="15000">15k · deep work</option>
+                <option value="25000">25k · heavy run</option>
+              </select>
+            </fieldset>
+
+            <fieldset id="adv-force-human" class="run-question hidden">
+              <legend class="run-question-title">Human approval before sending</legend>
+              <div id="human-review-options" class="run-q-options" role="radiogroup" aria-label="Human review">
+                <button type="button" class="run-q-option selected" data-human-review="auto">
+                  <span class="run-q-option-title">No — auto-send</span>
+                  <span class="run-q-option-desc">Deliver when quality checks pass</span>
+                </button>
+                <button type="button" class="run-q-option" data-human-review="always">
+                  <span class="run-q-option-title">Yes — pause for review</span>
+                  <span class="run-q-option-desc">Always wait for human approval</span>
+                </button>
+              </div>
+              <input type="checkbox" id="force-human-toggle" class="run-q-hidden-control" tabindex="-1" aria-hidden="true" />
+            </fieldset>
+
+            <fieldset id="adv-deep-research" class="run-question hidden">
+              <legend class="run-question-title">Report depth</legend>
+              <div id="deep-research-options" class="run-q-options" role="radiogroup" aria-label="Deep research">
+                <button type="button" class="run-q-option selected" data-deep-research="off">
+                  <span class="run-q-option-title">No — standard report</span>
+                  <span class="run-q-option-desc">Faster, lower token use</span>
+                </button>
+                <button type="button" class="run-q-option" data-deep-research="on">
+                  <span class="run-q-option-title">Yes — deep research</span>
+                  <span class="run-q-option-desc">Debate loops &amp; stronger critique</span>
+                </button>
+              </div>
+              <input type="checkbox" id="deep-research-toggle" class="run-q-hidden-control" tabindex="-1" aria-hidden="true" />
+            </fieldset>
+
+            <p id="advanced-empty" class="muted advanced-empty hidden">No run options for this workflow.</p>
+          </div>
+        </details>
         <p id="pipeline-desc" class="muted composer-hint"></p>
         </div>
       </form>
@@ -329,87 +343,6 @@
     </aside>
   </div>
 
-  <!-- Run setup questionnaire (after welcome Start) -->
-  <div id="setup-modal" class="modal setup-modal hidden" role="dialog" aria-modal="true" aria-labelledby="setup-modal-title">
-    <div class="modal-backdrop" data-close-setup tabindex="-1"></div>
-    <div class="setup-card modal-card" tabindex="-1">
-      <header class="setup-modal-header">
-        <p class="workflow-eyebrow">Quick setup</p>
-        <h2 id="setup-modal-title">Configure your run</h2>
-        <p class="muted setup-modal-lead">Answer two short questions — then you can paste or demo a ticket.</p>
-      </header>
-      <div id="advanced-config" class="run-questionnaire run-questionnaire--modal" aria-label="Run setup">
-        <fieldset id="adv-token-budget" class="run-question">
-          <legend class="run-question-title">How much AI work should agents do?</legend>
-          <p class="run-question-help muted">
-            Pick a token budget for this run. Shorter replies cost less; near the limit, routing switches to a faster path.
-          </p>
-          <div id="token-budget-options" class="run-q-options" role="radiogroup" aria-label="Token budget">
-            <button type="button" class="run-q-option" data-tokens="4000">
-              <span class="run-q-option-title">4k · Quick reply</span>
-              <span class="run-q-option-desc">Simple tickets &amp; fast FAQ</span>
-            </button>
-            <button type="button" class="run-q-option" data-tokens="8000">
-              <span class="run-q-option-title">8k · Balanced</span>
-              <span class="run-q-option-desc">Most support tickets</span>
-            </button>
-            <button type="button" class="run-q-option" data-tokens="15000">
-              <span class="run-q-option-title">15k · Deep work</span>
-              <span class="run-q-option-desc">Complex routing &amp; specialists</span>
-            </button>
-            <button type="button" class="run-q-option" data-tokens="25000">
-              <span class="run-q-option-title">25k · Heavy run</span>
-              <span class="run-q-option-desc">Long threads &amp; escalation</span>
-            </button>
-          </div>
-          <select id="token-budget-select" class="run-q-hidden-control" tabindex="-1" aria-hidden="true">
-            <option value="4000">4k · quick reply</option>
-            <option value="8000" selected>8k · balanced</option>
-            <option value="15000">15k · deep work</option>
-            <option value="25000">25k · heavy run</option>
-          </select>
-        </fieldset>
-
-        <fieldset id="adv-force-human" class="run-question hidden">
-          <legend class="run-question-title">Should a human approve the reply before sending?</legend>
-          <p class="run-question-help muted">Choose whether agents auto-send or pause for your review.</p>
-          <div id="human-review-options" class="run-q-options run-q-options--stack" role="radiogroup" aria-label="Human review">
-            <button type="button" class="run-q-option selected" data-human-review="auto">
-              <span class="run-q-option-title">No — auto-send</span>
-              <span class="run-q-option-desc">Deliver when quality checks pass</span>
-            </button>
-            <button type="button" class="run-q-option" data-human-review="always">
-              <span class="run-q-option-title">Yes — pause for review</span>
-              <span class="run-q-option-desc">Always wait for human approval</span>
-            </button>
-          </div>
-          <input type="checkbox" id="force-human-toggle" class="run-q-hidden-control" tabindex="-1" aria-hidden="true" />
-        </fieldset>
-
-        <fieldset id="adv-deep-research" class="run-question hidden">
-          <legend class="run-question-title">Do you want a deeper, more critical report?</legend>
-          <p class="run-question-help muted">Deep research runs extra debate loops before delivery.</p>
-          <div id="deep-research-options" class="run-q-options run-q-options--stack" role="radiogroup" aria-label="Deep research">
-            <button type="button" class="run-q-option selected" data-deep-research="off">
-              <span class="run-q-option-title">No — standard report</span>
-              <span class="run-q-option-desc">Faster, lower token use</span>
-            </button>
-            <button type="button" class="run-q-option" data-deep-research="on">
-              <span class="run-q-option-title">Yes — deep research</span>
-              <span class="run-q-option-desc">Debate loops &amp; stronger critique</span>
-            </button>
-          </div>
-          <input type="checkbox" id="deep-research-toggle" class="run-q-hidden-control" tabindex="-1" aria-hidden="true" />
-        </fieldset>
-
-        <p id="advanced-empty" class="muted advanced-empty hidden">No run options for this workflow.</p>
-      </div>
-      <footer class="setup-modal-foot">
-        <button type="button" id="setup-continue-btn" class="setup-continue-btn">Continue to ticket</button>
-      </footer>
-    </div>
-  </div>
-
   <!-- Human review modal (auto-opens when a run needs approval) -->
   <div id="hitl-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="hitl-title">
     <div class="modal-backdrop" data-close-modal></div>
@@ -437,6 +370,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=109"></script>
+  <script type="module" src="/static/app.js?v=109"></script>
 </body>
 </html>

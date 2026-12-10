@@ -4835,3 +4835,20 @@ body {
   font-size: 0.78rem;
   padding: 0.35rem 0.65rem;
 }
+
+.composer-run-options {
+  width: 100%;
+  max-width: 780px;
+  margin: 0.6rem auto 0;
+}
+.composer-run-options > summary {
+  text-align: center;
+  font-size: 0.76rem;
+}
+.composer-run-questionnaire {
+  margin: 0.4rem 0 0.25rem;
+  padding: 0.75rem 0.85rem 0.25rem;
+}
+.composer-run-questionnaire .run-q-options {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}

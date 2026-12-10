@@ -152,7 +152,7 @@ flowchart TD
   escalate --> deliver
 ```
 
-After login, choose **Research report** or **Customer support ticket** from the workflow picker. The selected workflow then opens its tailored chat composer; both workflows run on the same orchestration engine.
+First-time visitors land directly on the **Customer support** composer (with one-click demo tickets, pre-seeded sample runs, and side-by-side ticket comparison); no sign-in wall blocks reviewers.
 
 ---
 
@@ -218,7 +218,17 @@ On push/PR, GitHub Actions runs the same test suite (see `.github/workflows/ci.y
 
 Coverage includes graph transitions, retries/timeouts, planner, ReAct researcher, **LLM streaming (markdown vs JSON)**, budget/circuit breaker, workflow config presets, telemetry, HITL revise, fixer recovery, crash resume, knowledge, and Zendesk sim.
 
-### 4. Docker deploy
+### 4. Routing & budget benchmark
+
+Measure specialist routing accuracy, fast-path vs. deep-specialist token savings, and circuit-breaker fallback behavior:
+
+```bash
+python benchmarks/eval_routing.py
+# Optional live LLM run (uses configured Groq/Gemini key):
+python benchmarks/eval_routing.py --live --limit 6
+```
+
+### 5. Docker deploy
 
 ```bash
 # PowerShell
@@ -260,25 +270,22 @@ When a run is **PAUSED**, the review UI shows the critic score, feedback, and dr
 
 ---
 
-## Auth, rate limits & cache (public deploy)
+## Access, rate limits & cache (public demo)
 
-For a **public** URL you should protect Gemini quota:
+Public sign-in is disabled so reviewers and interviewers can explore the dashboard immediately. LLM quota is protected via per-IP rate limits and token budgets:
 
 | Env var | Purpose |
 |---------|---------|
-| `APP_PASSWORD` | Demo login password (required for public) |
-| `API_KEY` | Optional `X-API-Key` / Bearer for scripts |
-| `SESSION_SECRET` | Signs session cookies — use a long random string |
-| `COOKIE_SECURE` | `true` when the site is on HTTPS |
+| `RATE_LIMIT_RUNS` | Start-run rate limit per IP (default `15/hour`) |
+| `RATE_LIMIT_MUTATE` | Approve / resume / delete limit per IP (default `30/minute`) |
 | `GEMINI_HTTP_TIMEOUT_MS` | Abort hung Gemini HTTP calls (default `45000`) |
 
 **Behavior**
-- If `APP_PASSWORD` is set → `/` redirects to `/login`; API routes need session cookie or `X-API-Key`
-- If `APP_PASSWORD` is empty → open access (local only)
+- `/` opens the dashboard directly (no `/login` redirect); empty databases are pre-seeded with 3 completed support runs
+- Knowledge retrieval uses SQLite FTS5 (`porter unicode61` BM25) with lexical fallback and standing policy injection
 
 **Rate limits** (per IP)
-- Start run: **5 / hour**
-- Login: **10 / minute**
+- Start run: **15 / hour** (configurable via `RATE_LIMIT_RUNS`)
 - Approve / resume / delete: **30 / minute**
 - General reads: up to **120 / minute**
 
@@ -286,13 +293,6 @@ For a **public** URL you should protect Gemini quota:
 - Graph metadata: 5 minutes
 - Web search results (same query): 10 minutes
 - Health payload: 10 seconds
-
-```env
-APP_PASSWORD=your-demo-password
-SESSION_SECRET=some-long-random-value
-API_KEY=optional-script-key
-COOKIE_SECURE=true
-```
 
 ---
 

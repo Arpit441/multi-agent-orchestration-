@@ -73,11 +73,12 @@ class KnowledgeDoc:
 
 
 class KnowledgeStore:
-    """SQLite-backed document store with simple lexical retrieval (no embeddings)."""
+    """SQLite-backed document store with FTS5 BM25 search and lexical fallback."""
 
     def __init__(self, db_path: str | Path = "data/knowledge.db") -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fts_enabled = False
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -108,6 +109,33 @@ class KnowledgeStore:
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
                 """
             )
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                        chunk_id UNINDEXED,
+                        doc_id UNINDEXED,
+                        filename UNINDEXED,
+                        chunk_index UNINDEXED,
+                        content,
+                        tokenize='porter unicode61'
+                    )
+                    """
+                )
+                # Backfill any pre-existing chunks into the FTS5 index.
+                conn.execute(
+                    """
+                    INSERT INTO chunks_fts (chunk_id, doc_id, filename, chunk_index, content)
+                    SELECT c.chunk_id, c.doc_id, c.filename, c.chunk_index, c.content
+                    FROM chunks c
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM chunks_fts f WHERE f.chunk_id = c.chunk_id
+                    )
+                    """
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
 
     def add_document(self, *, filename: str, content: str, title: str | None = None) -> KnowledgeDoc:
         content = content.strip()
@@ -130,13 +158,22 @@ class KnowledgeStore:
                 (doc_id, filename, title, content, len(content), created),
             )
             for i, chunk in enumerate(chunks):
+                chunk_id = str(uuid.uuid4())
                 conn.execute(
                     """
                     INSERT INTO chunks (chunk_id, doc_id, filename, chunk_index, content)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (str(uuid.uuid4()), doc_id, filename, i, chunk),
+                    (chunk_id, doc_id, filename, i, chunk),
                 )
+                if self._fts_enabled:
+                    conn.execute(
+                        """
+                        INSERT INTO chunks_fts (chunk_id, doc_id, filename, chunk_index, content)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (chunk_id, doc_id, filename, i, chunk),
+                    )
 
         return KnowledgeDoc(
             doc_id=doc_id,
@@ -163,6 +200,8 @@ class KnowledgeStore:
 
     def delete_document(self, doc_id: str) -> bool:
         with self._connect() as conn:
+            if self._fts_enabled:
+                conn.execute("DELETE FROM chunks_fts WHERE doc_id = ?", (doc_id,))
             cur = conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
             _ = cur
             cur2 = conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
@@ -172,6 +211,42 @@ class KnowledgeStore:
         q_tokens = _tokenize(query)
         if not q_tokens:
             return []
+
+        if self._fts_enabled:
+            fts_query = " OR ".join(f'"{t}"' for t in sorted(q_tokens))
+            try:
+                with self._connect() as conn:
+                    fts_rows = conn.execute(
+                        """
+                        SELECT filename, chunk_index, content, bm25(chunks_fts) AS rank
+                        FROM chunks_fts
+                        WHERE chunks_fts MATCH ?
+                        ORDER BY rank ASC
+                        LIMIT ?
+                        """,
+                        (fts_query, max(1, int(top_k))),
+                    ).fetchall()
+                if fts_rows:
+                    results: list[dict[str, Any]] = []
+                    for row in fts_rows:
+                        c_tokens = _tokenize(row["content"])
+                        overlap = len(q_tokens & c_tokens)
+                        # bm25() returns negative values where more-negative is a better match.
+                        bm25_score = max(0.0, -float(row["rank"]))
+                        lexical_boost = overlap / (len(q_tokens) ** 0.5)
+                        results.append(
+                            {
+                                "filename": row["filename"],
+                                "chunk_index": row["chunk_index"],
+                                "score": round(bm25_score + lexical_boost, 3),
+                                "content": row["content"],
+                            }
+                        )
+                    return results
+                return []
+            except sqlite3.OperationalError:
+                pass
+
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT chunk_id, doc_id, filename, chunk_index, content FROM chunks"

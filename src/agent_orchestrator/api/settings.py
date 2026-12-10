@@ -31,8 +31,8 @@ class Settings(BaseSettings):
     session_secret: str = "change-me-in-production"
     cookie_secure: bool = False  # set True behind HTTPS
 
-    # Rate limits (SlowAPI strings)
-    rate_limit_runs: str = "30/hour"
+    # Rate limits (SlowAPI strings) — protect LLM quota on open/public demos
+    rate_limit_runs: str = "15/hour"
     rate_limit_login: str = "10/minute"
     rate_limit_mutate: str = "30/minute"
 
