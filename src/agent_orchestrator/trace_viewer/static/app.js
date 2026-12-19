@@ -29,6 +29,12 @@ import {
   formatTokenCount,
 } from "./js/utils.js";
 import { refreshKnowledge, bindKnowledgePanel } from "./js/knowledge.js";
+import {
+  bindByokUi,
+  ensureUserApiKey,
+  getUserLlmHeaders,
+  closeByokModal,
+} from "./js/byok.js";
 
 let pendingDemoTicket = null;
 
@@ -997,6 +1003,7 @@ function startCompareSlotPolling(slotId) {
 }
 
 async function runCompareSlot(slotId) {
+  if (!ensureUserApiKey({ preferModal: true })) return;
   const panel = document.querySelector(`[data-compare-slot="${slotId}"]`);
   if (!panel) return;
   const message = (panel.querySelector(".ticket-compare-input")?.value || "").trim();
@@ -1024,7 +1031,10 @@ async function runCompareSlot(slotId) {
     const payload = buildCompareRunPayload(message, tokenLimit);
     const data = await api("/api/runs", {
       method: "POST",
-      headers: { "Idempotency-Key": newIdempotencyKey() },
+      headers: {
+        "Idempotency-Key": newIdempotencyKey(),
+        ...getUserLlmHeaders(),
+      },
       body: JSON.stringify(payload),
     });
     compareSlots[slotId].runId = data.run_id;
@@ -1156,6 +1166,7 @@ async function runDemoTicket(demoId) {
   }
 
   selectWorkflow("support_resolution");
+  if (!ensureUserApiKey()) return;
 
   const input = document.getElementById("composer-input");
   if (input) {
@@ -1184,6 +1195,7 @@ async function runDemoTicket(demoId) {
 }
 
 async function startSupportRunFromComposer() {
+  if (!ensureUserApiKey()) return;
   const pipeline = document.getElementById("pipeline")?.value || "support_resolution";
   const input = document.getElementById("composer-input");
   const text = (input?.value || "").trim();
@@ -1209,7 +1221,10 @@ async function startSupportRunFromComposer() {
 
   const data = await api("/api/runs", {
     method: "POST",
-    headers: { "Idempotency-Key": newIdempotencyKey() },
+    headers: {
+      "Idempotency-Key": newIdempotencyKey(),
+      ...getUserLlmHeaders(),
+    },
     body: JSON.stringify(payload),
   });
 
@@ -3694,6 +3709,7 @@ document.getElementById("start-form").addEventListener("submit", async (e) => {
       alert("Type what you want researched.");
       return;
     }
+    if (!ensureUserApiKey()) return;
     const payload = {
       graph: "research_report",
       topic: text,
@@ -3704,7 +3720,10 @@ document.getElementById("start-form").addEventListener("submit", async (e) => {
     if (advanced.config_override) payload.config_override = advanced.config_override;
     const data = await api("/api/runs", {
       method: "POST",
-      headers: { "Idempotency-Key": newIdempotencyKey() },
+      headers: {
+        "Idempotency-Key": newIdempotencyKey(),
+        ...getUserLlmHeaders(),
+      },
       body: JSON.stringify(payload),
     });
     input.value = "";
@@ -4192,6 +4211,7 @@ document.getElementById("view-final-btn")?.addEventListener("click", () => {
 
 async function submitHitlDecision(decision, comment) {
   if (!selectedRunId) return;
+  if (decision === "revise" && !ensureUserApiKey({ preferModal: true })) return;
 
   let openKey = `${selectedRunId}:0:0`;
   try {
@@ -4206,6 +4226,7 @@ async function submitHitlDecision(decision, comment) {
 
   await api(`/api/runs/${selectedRunId}/approve`, {
     method: "POST",
+    headers: getUserLlmHeaders(),
     body: JSON.stringify({ decision, comment: comment || "" }),
   });
   const watch = async () => {
@@ -4276,9 +4297,11 @@ document.getElementById("reject-btn").addEventListener("click", async () => {
 
 document.getElementById("resume-btn").addEventListener("click", async () => {
   if (!selectedRunId) return;
+  if (!ensureUserApiKey({ preferModal: true })) return;
   closeHitlModal();
   await api(`/api/runs/${selectedRunId}/resume`, {
     method: "POST",
+    headers: getUserLlmHeaders(),
     body: JSON.stringify({}),
   });
   setTimeout(() => selectRun(selectedRunId), 500);
@@ -4291,8 +4314,13 @@ document.querySelectorAll("[data-close-modal]").forEach((el) => {
 });
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeHitlModal();
+  if (e.key === "Escape") {
+    closeHitlModal();
+    closeByokModal();
+  }
 });
+
+bindByokUi();
 
 refreshRuns().catch(console.error);
 setInterval(() => refreshRuns().catch(() => {}), 5000);

@@ -42,6 +42,10 @@
         </details>
       </div>
 
+      <div class="sidebar-byok-wrap">
+        <button id="byok-sidebar-btn" type="button" class="byok-sidebar-btn">🔑 Add API key (required)</button>
+      </div>
+
       <div class="sidebar-customers">
         <p class="sidebar-label">Customer tickets</p>
         <ul id="run-list" class="run-list"></ul>
@@ -173,6 +177,10 @@
             </div>
             <button type="button" id="ticket-compare-close" class="ghost ticket-compare-close">← Back</button>
           </header>
+          <div id="compare-byok-banner" class="compare-byok-banner">
+            <span>🔑 <strong>API key required</strong> to run live comparisons — we never store your key on our server.</span>
+            <button type="button" id="compare-byok-btn" class="compare-byok-btn">Add API key</button>
+          </div>
           <div id="ticket-compare-panels" class="ticket-compare-panels"></div>
         </section>
 
@@ -221,6 +229,40 @@
           <div id="support-fields" class="composer-extra hidden">
             <input id="customer-name" maxlength="120" placeholder="Enter your name (optional)" />
           </div>
+          <section id="byok-card" class="byok-card" aria-label="Your API key">
+            <div id="byok-setup-box" class="byok-setup-box">
+              <div class="byok-head">
+                <span class="byok-title">🔑 Enter your API key to run agents</span>
+                <span class="byok-privacy-badge">Never stored on server</span>
+              </div>
+              <p class="byok-privacy-note">
+                <strong>We will NOT store your API key</strong> in any database or server log. It stays only in this browser tab (<code>sessionStorage</code>) for your current session and is deleted when you close the tab.
+              </p>
+              <div class="byok-controls">
+                <select id="byok-provider" aria-label="LLM provider">
+                  <option value="groq">Groq (Llama 3.3)</option>
+                  <option value="gemini">Gemini (Flash)</option>
+                </select>
+                <input
+                  id="byok-api-key"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Paste your Groq (gsk_...) or Gemini (AIza...) API key"
+                  aria-label="API key"
+                />
+                <button type="button" id="byok-save-btn" class="byok-save-btn">Save for tab</button>
+              </div>
+              <p id="byok-error" class="err byok-error hidden" role="alert"></p>
+            </div>
+            <div id="byok-active-box" class="byok-active-box hidden">
+              <span id="byok-active-label" class="byok-active-label">🔑 API key active (this browser tab only — never stored on server)</span>
+              <div class="byok-active-actions">
+                <button type="button" id="byok-change-btn" class="ghost">Change</button>
+                <button type="button" id="byok-clear-btn" class="ghost danger-text">Clear</button>
+              </div>
+            </div>
+          </section>
           <div id="composer-demo-section" class="composer-demo-section">
             <div id="demo-ticket-chips" class="demo-ticket-chips" aria-label="Demo tickets">
               <span class="demo-ticket-kicker">Try demo</span>
@@ -341,6 +383,52 @@
         </div>
       </details>
     </aside>
+  </div>
+
+  <!-- BYOK API Key modal (used when starting from Compare view / sidebar / HITL) -->
+  <div id="byok-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="byok-modal-title">
+    <div class="modal-backdrop" data-close-byok tabindex="-1"></div>
+    <div class="modal-card byok-modal-card" tabindex="-1">
+      <header class="modal-header">
+        <div>
+          <h3 id="byok-modal-title">🔑 Enter your Gemini or Groq API key</h3>
+          <p class="muted">Required to run agents live.</p>
+        </div>
+        <button type="button" class="ghost" data-close-byok aria-label="Close">Close</button>
+      </header>
+      <div class="modal-body">
+        <p class="byok-privacy-note">
+          <strong>We will NOT store your API key</strong> on our server, database, or logs. It is kept only in this browser tab (<code>sessionStorage</code>) and cleared when the tab closes.
+        </p>
+        <div class="byok-modal-fields">
+          <label>
+            Provider
+            <select id="byok-modal-provider">
+              <option value="groq">Groq (Llama 3.3)</option>
+              <option value="gemini">Gemini (Flash)</option>
+            </select>
+          </label>
+          <label>
+            API Key
+            <input
+              id="byok-modal-key"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Paste gsk_... or AIza..."
+            />
+          </label>
+        </div>
+        <p id="byok-modal-error" class="err byok-error hidden" role="alert"></p>
+      </div>
+      <footer class="modal-footer">
+        <div class="row modal-actions">
+          <button type="button" id="byok-modal-save" class="ok">Use key for this tab</button>
+          <button type="button" id="byok-modal-clear" class="ghost danger-text">Clear key</button>
+          <button type="button" class="ghost" data-close-byok>Cancel</button>
+        </div>
+      </footer>
+    </div>
   </div>
 
   <!-- Human review modal (auto-opens when a run needs approval) -->

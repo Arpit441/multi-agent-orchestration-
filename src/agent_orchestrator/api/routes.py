@@ -36,6 +36,7 @@ from agent_orchestrator.examples.research_report_pipeline import (
 )
 from agent_orchestrator.examples.support_resolution_pipeline import default_support_state
 from agent_orchestrator.knowledge import extract_text_from_bytes, get_knowledge_store
+from agent_orchestrator.llm import GeminiClient, GroqClient, build_user_llm_client, use_llm_client
 
 public_router = APIRouter(prefix="/api")
 router = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
@@ -92,10 +93,41 @@ def _serialize(run: RunRecord) -> dict[str, Any]:
     return payload
 
 
-async def _run_in_background(run_id: str) -> None:
+def _extract_user_llm_client(
+    request: Request,
+    *,
+    required: bool = True,
+) -> GeminiClient | GroqClient | None:
+    api_key = (request.headers.get("X-LLM-API-Key") or "").strip()
+    provider = (request.headers.get("X-LLM-Provider") or "auto").strip().lower()
+    if not api_key:
+        if required:
+            raise HTTPException(
+                400,
+                "Please enter your own Gemini or Groq API key to run agents. "
+                "Your key is used only for this request and is never stored on our server.",
+            )
+        return None
+    settings = get_settings()
     try:
-        runner, _ = await runner_registry.get_runner_for_run(run_id)
-        await runner.execute(run_id=run_id)
+        return build_user_llm_client(
+            api_key,
+            provider=provider,
+            groq_model=settings.groq_model,
+            gemini_model=settings.gemini_model,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+async def _run_in_background(
+    run_id: str,
+    user_llm: GeminiClient | GroqClient | None = None,
+) -> None:
+    try:
+        with use_llm_client(user_llm):
+            runner, _ = await runner_registry.get_runner_for_run(run_id)
+            await runner.execute(run_id=run_id)
     except Exception as exc:  # noqa: BLE001
         store = runner_registry.get_store()
         run = await store.load_run(run_id)
@@ -165,6 +197,8 @@ async def _create_run_idempotent(
     default_key: str | None = None,
     extra_response: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    user_llm = _extract_user_llm_client(request, required=True)
+
     try:
         runner = runner_registry.get_runner(body.graph)
     except KeyError as exc:
@@ -224,7 +258,7 @@ async def _create_run_idempotent(
                     return payload
             raise HTTPException(409, f"Idempotency conflict: {exc}") from exc
 
-    background.add_task(_run_in_background, run.run_id)
+    background.add_task(_run_in_background, run.run_id, user_llm)
     payload = {
         "run_id": run.run_id,
         "status": run.status.value,
@@ -250,6 +284,7 @@ async def health(request: Request) -> dict[str, Any]:
         return {
             "status": "ok",
             "auth_required": auth_enabled(),
+            "byok_required": True,
             "cache": cache_stats(),
             "llm": {
                 "provider": getattr(client, "provider", type(client).__name__),
@@ -461,15 +496,20 @@ async def approve_run(
         raise HTTPException(404, str(exc)) from exc
     if run.status != RunStatus.PAUSED:
         raise HTTPException(400, f"Run is not paused (status={run.status.value})")
+    user_llm = _extract_user_llm_client(
+        request,
+        required=(body.decision == "revise"),
+    )
 
     async def _approve() -> None:
         try:
-            await runner.approve(
-                run_id,
-                decision=body.decision,
-                edited_state=body.edited_state,
-                comment=body.comment,
-            )
+            with use_llm_client(user_llm):
+                await runner.approve(
+                    run_id,
+                    decision=body.decision,
+                    edited_state=body.edited_state,
+                    comment=body.comment,
+                )
         except Exception as exc:  # noqa: BLE001
             loaded = await runner.store.load_run(run_id)
             if loaded:
@@ -501,9 +541,11 @@ async def resume_run(
     if run.status not in (RunStatus.PAUSED, RunStatus.FAILED, RunStatus.PENDING, RunStatus.RETRYING):
         if run.status != RunStatus.RUNNING:
             raise HTTPException(400, f"Cannot resume run in status {run.status.value}")
+    user_llm = _extract_user_llm_client(request, required=True)
 
     async def _resume() -> None:
-        await runner.resume(run_id, body.state_updates)
+        with use_llm_client(user_llm):
+            await runner.resume(run_id, body.state_updates)
 
     background.add_task(_resume)
     return {"run_id": run_id, "message": "Resume started", "status": run.status.value}

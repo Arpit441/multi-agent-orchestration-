@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 
 
 @dataclass
@@ -319,6 +321,31 @@ def build_llm_client(
     )
 
 
+def build_user_llm_client(
+    api_key: str,
+    *,
+    provider: str = "auto",
+    groq_model: str = "",
+    gemini_model: str = "",
+) -> GeminiClient | GroqClient:
+    """Build a per-run BYOK client directly from the visitor's key (never falls back to env)."""
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("API key is required.")
+    choice = (provider or "auto").strip().lower()
+    if choice not in {"groq", "gemini"}:
+        choice = "groq" if key.startswith("gsk_") else "gemini"
+    if choice == "groq":
+        return GroqClient(
+            api_key=key,
+            model=groq_model or os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        )
+    return GeminiClient(
+        api_key=key,
+        model=gemini_model or os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest"),
+    )
+
+
 def _sanitize_json_control_chars(text: str) -> str:
     """Escape raw control characters that LLMs often leave inside JSON strings."""
 
@@ -463,10 +490,30 @@ def _salvage_json_object(text: str) -> dict[str, Any] | None:
 
 
 _default_client: GeminiClient | GroqClient | None = None
+_run_client_var: ContextVar[GeminiClient | GroqClient | None] = ContextVar(
+    "agent_orchestrator_run_llm_client",
+    default=None,
+)
+
+
+@contextmanager
+def use_llm_client(client: GeminiClient | GroqClient | None) -> Iterator[None]:
+    """Bind a per-run LLM client to the current async task context."""
+    if client is None:
+        yield
+        return
+    token = _run_client_var.set(client)
+    try:
+        yield
+    finally:
+        _run_client_var.reset(token)
 
 
 def get_gemini_client() -> GeminiClient | GroqClient:
-    """Return the active LLM client (Groq preferred when ``GROQ_API_KEY`` is set)."""
+    """Return the per-run BYOK client if active, else the default client."""
+    override = _run_client_var.get()
+    if override is not None:
+        return override
     global _default_client
     if _default_client is None:
         _default_client = build_llm_client()

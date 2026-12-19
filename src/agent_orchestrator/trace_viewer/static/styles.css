@@ -4852,3 +4852,153 @@ body {
 .composer-run-questionnaire .run-q-options {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
+
+/* BYOK API key card, sidebar pill, and privacy notice */
+.sidebar-byok-wrap {
+  padding: 0 0 0.65rem;
+}
+.byok-sidebar-btn {
+  width: 100%;
+  text-align: left;
+  font-size: 0.78rem;
+  font-weight: 650;
+  padding: 0.48rem 0.65rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 50%, rgba(255, 255, 255, 0.2));
+  background: color-mix(in srgb, var(--warn) 18%, var(--dominant-deep));
+  color: var(--on-dominant);
+}
+.byok-sidebar-btn.byok-sidebar-ready {
+  border-color: color-mix(in srgb, var(--ok) 55%, rgba(255, 255, 255, 0.2));
+  background: color-mix(in srgb, var(--ok) 22%, var(--dominant-deep));
+}
+.byok-card {
+  width: 100%;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  background: color-mix(in srgb, var(--bg2) 92%, white);
+  padding: 0.8rem 0.95rem;
+  box-shadow: 0 4px 16px rgba(14, 33, 41, 0.06);
+}
+.byok-card.byok-ready {
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--line));
+  padding: 0.5rem 0.85rem;
+}
+.byok-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.35rem;
+}
+.byok-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text);
+}
+.byok-privacy-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 14%, white);
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--line));
+}
+.byok-privacy-note {
+  margin: 0 0 0.6rem;
+  font-size: 0.77rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.byok-privacy-note code {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.72rem;
+  background: color-mix(in srgb, var(--dominant) 8%, transparent);
+  padding: 0.06rem 0.28rem;
+  border-radius: 4px;
+}
+.byok-controls {
+  display: flex;
+  gap: 0.45rem;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+.byok-controls select {
+  padding: 0.48rem 0.6rem;
+  font-size: 0.8rem;
+  border-radius: 10px;
+}
+.byok-controls input {
+  flex: 1 1 220px;
+  min-width: 180px;
+  padding: 0.48rem 0.7rem;
+  font-size: 0.82rem;
+  border-radius: 10px;
+}
+.byok-save-btn {
+  padding: 0.48rem 0.9rem;
+  font-size: 0.82rem;
+  border-radius: 10px;
+}
+.byok-error {
+  margin: 0.45rem 0 0;
+  font-size: 0.78rem;
+  color: var(--bad);
+  font-weight: 600;
+}
+.byok-error.hidden { display: none; }
+.byok-active-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.byok-active-box.hidden { display: none; }
+.byok-setup-box.hidden { display: none; }
+.byok-active-label {
+  font-size: 0.78rem;
+  font-weight: 650;
+  color: var(--ok);
+}
+.byok-active-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+.byok-active-actions button {
+  padding: 0.25rem 0.6rem;
+  font-size: 0.74rem;
+}
+.compare-byok-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg2));
+  font-size: 0.84rem;
+}
+.compare-byok-banner.hidden { display: none; }
+.compare-byok-btn {
+  padding: 0.4rem 0.8rem;
+  font-size: 0.8rem;
+}
+.byok-modal-card {
+  width: min(480px, calc(100vw - 2rem));
+}
+.byok-modal-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.byok-modal-fields select,
+.byok-modal-fields input {
+  width: 100%;
+  margin-top: 0.25rem;
+}
