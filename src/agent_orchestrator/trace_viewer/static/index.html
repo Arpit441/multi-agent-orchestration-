@@ -7,31 +7,31 @@
   <title>Agent Orchestrator</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css?v=109" />
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
   <button id="sidebar-show-btn" type="button" class="sidebar-show-btn hidden" title="Show sidebar" aria-label="Show sidebar">›</button>
 
-  <div class="chat-app">
+  <div class="chat-app welcome-only">
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-top">
         <div class="sidebar-brand-row">
           <p class="brand">Agent Orchestrator</p>
           <button id="sidebar-hide-btn" type="button" class="ghost sidebar-toggle" title="Hide sidebar" aria-label="Hide sidebar">‹</button>
         </div>
-        <button id="new-task-btn" type="button" class="new-task">+ New task</button>
+        <button id="new-task-btn" type="button" class="new-task hidden">+ New simulation</button>
       </div>
 
       <div id="sidebar-company" class="sidebar-company">
-        <p class="sidebar-label">Company</p>
+        <p class="sidebar-label">Knowledge base</p>
         <details id="knowledge-panel" class="sidebar-tool sidebar-company-panel">
-          <summary>Knowledge &amp; policies</summary>
-          <p class="sidebar-tool-hint muted">Org-wide docs for agents — tone, refunds, FAQs. Not per customer.</p>
+          <summary>Company docs &amp; policies</summary>
+          <p class="sidebar-tool-hint muted">Org-wide docs agents follow — tone, refunds, FAQs.</p>
           <form id="knowledge-form" class="knowledge-form">
             <label class="knowledge-file-label">
-              <span class="knowledge-file-btn">Choose file</span>
+              <span class="knowledge-file-btn">Choose file (.txt, .md, .pdf)</span>
               <input id="knowledge-file" type="file" accept=".txt,.md,.markdown,.csv,.pdf,text/plain" />
               <span id="knowledge-file-name" class="knowledge-file-name muted">No file selected</span>
             </label>
@@ -42,27 +42,24 @@
         </details>
       </div>
 
-      <div class="sidebar-byok-wrap">
-        <button id="byok-sidebar-btn" type="button" class="byok-sidebar-btn">🔑 Add API key (required)</button>
-      </div>
-
       <div class="sidebar-customers">
-        <p class="sidebar-label">Customer tickets</p>
+        <p class="sidebar-label">Recent runs</p>
         <ul id="run-list" class="run-list"></ul>
       </div>
     </aside>
 
     <main class="chat-main">
-      <button
-        type="button"
-        id="open-ticket-compare-btn"
-        class="ticket-compare-open-btn ticket-compare-open-btn--corner hidden"
-      >
-        Compare tickets
-      </button>
+      <div class="landing-toolbar">
+        <span class="landing-badge">Multi-Agent Support Router</span>
+        <div class="landing-toolbar-actions">
+          <button type="button" id="open-ticket-compare-btn" class="ghost toolbar-pill-btn hidden">Compare tickets</button>
+          <button type="button" id="byok-top-btn" class="ghost toolbar-pill-btn">🔑 API Key: Not set</button>
+        </div>
+      </div>
+
       <header class="chat-topbar">
         <div class="topbar-title">
-          <p class="detail-kicker" id="detail-kicker">New task</p>
+          <p class="detail-kicker" id="detail-kicker">Simulation</p>
           <h2 id="detail-title">Ready when you are.</h2>
           <p id="detail-subtitle" class="detail-subtitle hidden"></p>
         </div>
@@ -75,7 +72,7 @@
             id="cost-strip-label"
             class="cost-strip-label"
             title="How much of your token limit the agents have used on this run. Near the limit, the planner may switch to a faster, cheaper path."
-          >Token usage</span>
+          >Tokens</span>
           <div
             id="token-bar-track"
             class="token-bar-track"
@@ -89,36 +86,31 @@
         <span id="status-pill" class="pill">—</span>
       </header>
 
+      <div id="demo-replay-banner" class="demo-replay-banner hidden" role="status">
+        <span id="demo-replay-label">Simulated Demo Replay · No API key required</span>
+        <div class="demo-replay-actions">
+          <button type="button" id="demo-replay-skip-btn" class="ghost hidden">Skip to final →</button>
+          <button type="button" id="demo-replay-add-key-btn" class="ghost">Use your own API key</button>
+          <button type="button" id="demo-replay-dismiss-btn" class="ghost demo-replay-dismiss" title="Dismiss banner" aria-label="Dismiss replay banner">×</button>
+        </div>
+      </div>
+
       <div id="circuit-banner" class="circuit-banner hidden" role="status">
         Switched to fast fallback
       </div>
 
       <div id="thread" class="thread">
         <div id="empty-state" class="empty-state">
-          <div id="workflow-picker" class="workflow-picker">
-            <p class="workflow-eyebrow">Get started</p>
+          <div id="workflow-picker" class="workflow-picker hidden">
+            <p class="workflow-eyebrow">Workflows</p>
             <h1>Available workflows</h1>
-            <p class="muted">Pick a workflow. A <strong>planner</strong> assigns specialists; each agent reads shared state, acts, and <strong>hands off</strong> to the next — like a small engineering team.</p>
+            <p class="muted">Pick a workflow to test.</p>
             <div class="workflow-cards" role="list">
               <button type="button" class="workflow-card" data-workflow="research_report" role="listitem">
-                <span class="workflow-card-icon" aria-hidden="true">
-                  <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <rect x="8" y="6" width="26" height="34" rx="4" stroke="currentColor" stroke-width="2.2"/>
-                    <path d="M14 16h14M14 22h14M14 28h10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-                    <circle cx="34" cy="34" r="8" fill="currentColor" opacity="0.18"/>
-                    <path d="M34 30v8M30 34h8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-                  </svg>
-                </span>
                 <span class="workflow-card-title">Research report</span>
                 <span class="workflow-card-desc">Cited research with quality checks and optional human review.</span>
               </button>
               <button type="button" class="workflow-card" data-workflow="support_resolution" role="listitem">
-                <span class="workflow-card-icon" aria-hidden="true">
-                  <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M10 18a10 10 0 0 1 10-10h8a10 10 0 0 1 10 10v4a10 10 0 0 1-10 10h-4l-8 8v-8h-4A10 10 0 0 1 10 22v-4z" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
-                    <path d="M18 20h12M18 26h8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
-                  </svg>
-                </span>
                 <span class="workflow-card-title">Customer support ticket</span>
                 <span class="workflow-card-desc">Draft a policy-aware reply for an inbound support ticket.</span>
               </button>
@@ -127,11 +119,62 @@
 
           <div id="compose-hero" class="compose-hero">
             <button type="button" id="change-workflow-btn" class="ghost change-workflow hidden">← Change workflow</button>
-            <p id="compose-hero-eyebrow" class="workflow-eyebrow compose-hero-eyebrow">Multi-agent support</p>
-            <h1 id="compose-hero-title" class="compose-hero-title">Customer support</h1>
+            <p id="compose-hero-eyebrow" class="workflow-eyebrow compose-hero-eyebrow">Automated Customer Support</p>
+            <h1 id="compose-hero-title" class="compose-hero-title">Welcome to Automated Customer Support</h1>
             <p id="compose-hero-desc" class="muted compose-hero-desc">
-              Try a one-click demo below or paste your own message — agents triage, route to one specialist, and track token budgets live.
+              We will ask you a few quick questions to personalize and configure this project for you.
             </p>
+
+            <ol class="landing-pipeline-flow" aria-label="Multi-agent execution pipeline">
+              <li class="lp-node">
+                <span class="lp-icon" aria-hidden="true">🧠</span>
+                <span class="lp-copy">
+                  <strong>Knowledge</strong>
+                  <small>Policy lookup</small>
+                </span>
+              </li>
+              <li class="lp-arrow" aria-hidden="true">→</li>
+              <li class="lp-node">
+                <span class="lp-icon" aria-hidden="true">🎫</span>
+                <span class="lp-copy">
+                  <strong>Triage</strong>
+                  <small>Classify issue</small>
+                </span>
+              </li>
+              <li class="lp-arrow" aria-hidden="true">→</li>
+              <li class="lp-node">
+                <span class="lp-icon" aria-hidden="true">💬</span>
+                <span class="lp-copy">
+                  <strong>Cost Router</strong>
+                  <small>Fast vs. Deep</small>
+                </span>
+              </li>
+              <li class="lp-arrow" aria-hidden="true">→</li>
+              <li class="lp-node">
+                <span class="lp-icon" aria-hidden="true">⚡</span>
+                <span class="lp-copy">
+                  <strong>Specialist</strong>
+                  <small>FAQ / Billing / Tech</small>
+                </span>
+              </li>
+              <li class="lp-arrow" aria-hidden="true">→</li>
+              <li class="lp-node">
+                <span class="lp-icon" aria-hidden="true">✅</span>
+                <span class="lp-copy">
+                  <strong>Verifier</strong>
+                  <small>Quality check</small>
+                </span>
+              </li>
+            </ol>
+
+            <div class="welcome-cta-row">
+              <button type="button" id="welcome-start-btn" class="wizard-primary-btn welcome-cta-btn">
+                Get Started →
+              </button>
+              <button type="button" id="welcome-skip-btn" class="ghost welcome-skip-btn">
+                Explore recent runs &amp; compare view →
+              </button>
+            </div>
           </div>
         </div>
 
@@ -148,7 +191,7 @@
           <div class="team-orchestration-head">
             <h3 class="team-orchestration-title">Agent team pipeline</h3>
             <p id="team-orchestration-lead" class="team-orchestration-lead muted">
-              Updates from your plan — specialists run in this order
+              Specialists run in this order
             </p>
           </div>
           <ol id="team-orchestration-steps" class="team-orchestration-steps" role="list"></ol>
@@ -172,13 +215,13 @@
               <p class="workflow-eyebrow">Side by side</p>
               <h2 class="ticket-compare-title">Compare tickets</h2>
               <p class="muted ticket-compare-lead">
-                Enter a message and token limit on each side, then run — compare path, agents, tokens, and reply.
+                Run two tickets side by side to compare fast-path vs. deep specialist routing and token cost.
               </p>
             </div>
             <button type="button" id="ticket-compare-close" class="ghost ticket-compare-close">← Back</button>
           </header>
           <div id="compare-byok-banner" class="compare-byok-banner">
-            <span>🔑 <strong>API key required</strong> to run live comparisons — we never store your key on our server.</span>
+            <span>No API key set — clicking Run plays a simulated demo replay. Add a key in the top bar for live runs.</span>
             <button type="button" id="compare-byok-btn" class="compare-byok-btn">Add API key</button>
           </div>
           <div id="ticket-compare-panels" class="ticket-compare-panels"></div>
@@ -226,131 +269,21 @@
 
       <form id="start-form" class="composer">
         <div class="composer-stack">
-          <div id="support-fields" class="composer-extra hidden">
-            <input id="customer-name" maxlength="120" placeholder="Enter your name (optional)" />
-          </div>
-          <section id="byok-card" class="byok-card" aria-label="Your API key">
-            <div id="byok-setup-box" class="byok-setup-box">
-              <div class="byok-head">
-                <span class="byok-title">🔑 Enter your API key to run agents</span>
-                <span class="byok-privacy-badge">Never stored on server</span>
-              </div>
-              <p class="byok-privacy-note">
-                <strong>We will NOT store your API key</strong> in any database or server log. It stays only in this browser tab (<code>sessionStorage</code>) for your current session and is deleted when you close the tab.
-              </p>
-              <div class="byok-controls">
-                <select id="byok-provider" aria-label="LLM provider">
-                  <option value="groq">Groq (Llama 3.3)</option>
-                  <option value="gemini">Gemini (Flash)</option>
-                </select>
-                <input
-                  id="byok-api-key"
-                  type="password"
-                  autocomplete="off"
-                  spellcheck="false"
-                  placeholder="Paste your Groq (gsk_...) or Gemini (AIza...) API key"
-                  aria-label="API key"
-                />
-                <button type="button" id="byok-save-btn" class="byok-save-btn">Save for tab</button>
-              </div>
-              <p id="byok-error" class="err byok-error hidden" role="alert"></p>
-            </div>
-            <div id="byok-active-box" class="byok-active-box hidden">
-              <span id="byok-active-label" class="byok-active-label">🔑 API key active (this browser tab only — never stored on server)</span>
-              <div class="byok-active-actions">
-                <button type="button" id="byok-change-btn" class="ghost">Change</button>
-                <button type="button" id="byok-clear-btn" class="ghost danger-text">Clear</button>
-              </div>
-            </div>
-          </section>
-          <div id="composer-demo-section" class="composer-demo-section">
-            <div id="demo-ticket-chips" class="demo-ticket-chips" aria-label="Demo tickets">
-              <span class="demo-ticket-kicker">Try demo</span>
-              <button type="button" class="demo-ticket-chip" data-demo="simple_faq">Simple FAQ</button>
-              <button type="button" class="demo-ticket-chip" data-demo="angry_billing">Angry billing</button>
-              <button type="button" class="demo-ticket-chip" data-demo="technical_bug">Technical bug</button>
-            </div>
-            <p class="composer-custom-hint">Or paste your own customer message below</p>
-          </div>
-          <div class="composer-bar">
-          <div class="composer-selects">
-            <label class="composer-select composer-pipeline-wrap">
+          <div class="composer-selects hidden" style="display:none">
+            <label class="composer-select composer-pipeline-wrap hidden">
               <span class="composer-select-label">Workflow</span>
               <select id="pipeline" name="pipeline" title="Which pipeline to run"></select>
             </label>
             <label class="composer-select" id="report-type-wrap">
-              <span class="composer-select-label">Report type</span>
+              <span class="composer-select-label">Report</span>
               <select id="report-type" name="report-type" title="Report format"></select>
             </label>
           </div>
-          <textarea id="composer-input" rows="3" placeholder="Ask anything — e.g. Edge AI market for industrial IoT" maxlength="5000"></textarea>
-          <button type="submit" class="send-btn" title="Run agents">➤</button>
-        </div>
-        <details id="run-options-fold" class="advanced-panel composer-run-options">
-          <summary id="run-options-summary">Run options · 4k quick reply · Auto-send</summary>
-          <div id="advanced-config" class="run-questionnaire composer-run-questionnaire" aria-label="Run options">
-            <fieldset id="adv-token-budget" class="run-question">
-              <legend class="run-question-title">Token budget</legend>
-              <div id="token-budget-options" class="run-q-options" role="radiogroup" aria-label="Token budget">
-                <button type="button" class="run-q-option" data-tokens="4000">
-                  <span class="run-q-option-title">4k · Quick reply</span>
-                  <span class="run-q-option-desc">Simple tickets &amp; fast FAQ</span>
-                </button>
-                <button type="button" class="run-q-option" data-tokens="8000">
-                  <span class="run-q-option-title">8k · Balanced</span>
-                  <span class="run-q-option-desc">Most support tickets</span>
-                </button>
-                <button type="button" class="run-q-option" data-tokens="15000">
-                  <span class="run-q-option-title">15k · Deep work</span>
-                  <span class="run-q-option-desc">Complex routing &amp; specialists</span>
-                </button>
-                <button type="button" class="run-q-option" data-tokens="25000">
-                  <span class="run-q-option-title">25k · Heavy run</span>
-                  <span class="run-q-option-desc">Long threads &amp; escalation</span>
-                </button>
-              </div>
-              <select id="token-budget-select" class="run-q-hidden-control" tabindex="-1" aria-hidden="true">
-                <option value="4000">4k · quick reply</option>
-                <option value="8000" selected>8k · balanced</option>
-                <option value="15000">15k · deep work</option>
-                <option value="25000">25k · heavy run</option>
-              </select>
-            </fieldset>
-
-            <fieldset id="adv-force-human" class="run-question hidden">
-              <legend class="run-question-title">Human approval before sending</legend>
-              <div id="human-review-options" class="run-q-options" role="radiogroup" aria-label="Human review">
-                <button type="button" class="run-q-option selected" data-human-review="auto">
-                  <span class="run-q-option-title">No — auto-send</span>
-                  <span class="run-q-option-desc">Deliver when quality checks pass</span>
-                </button>
-                <button type="button" class="run-q-option" data-human-review="always">
-                  <span class="run-q-option-title">Yes — pause for review</span>
-                  <span class="run-q-option-desc">Always wait for human approval</span>
-                </button>
-              </div>
-              <input type="checkbox" id="force-human-toggle" class="run-q-hidden-control" tabindex="-1" aria-hidden="true" />
-            </fieldset>
-
-            <fieldset id="adv-deep-research" class="run-question hidden">
-              <legend class="run-question-title">Report depth</legend>
-              <div id="deep-research-options" class="run-q-options" role="radiogroup" aria-label="Deep research">
-                <button type="button" class="run-q-option selected" data-deep-research="off">
-                  <span class="run-q-option-title">No — standard report</span>
-                  <span class="run-q-option-desc">Faster, lower token use</span>
-                </button>
-                <button type="button" class="run-q-option" data-deep-research="on">
-                  <span class="run-q-option-title">Yes — deep research</span>
-                  <span class="run-q-option-desc">Debate loops &amp; stronger critique</span>
-                </button>
-              </div>
-              <input type="checkbox" id="deep-research-toggle" class="run-q-hidden-control" tabindex="-1" aria-hidden="true" />
-            </fieldset>
-
-            <p id="advanced-empty" class="muted advanced-empty hidden">No run options for this workflow.</p>
+          <div id="support-fields" class="hidden" style="display:none" aria-hidden="true">
+            <input id="customer-name" maxlength="120" tabindex="-1" />
           </div>
-        </details>
-        <p id="pipeline-desc" class="muted composer-hint"></p>
+
+          <p id="pipeline-desc" class="muted composer-hint" style="display:none"></p>
         </div>
       </form>
     </main>
@@ -367,7 +300,7 @@
       <section id="specialist-roster" class="specialist-roster hidden" aria-label="Which agent runs on this ticket">
         <header class="specialist-roster-header">
           <h3>Which agent runs</h3>
-          <p id="specialist-roster-sub" class="muted specialist-roster-sub">One agent handles this ticket — the rest are skipped to save cost</p>
+          <p id="specialist-roster-sub" class="muted specialist-roster-sub">One agent handles this ticket — the rest stay idle</p>
         </header>
         <ul id="specialist-roster-list" class="specialist-roster-list"></ul>
       </section>
@@ -385,20 +318,165 @@
     </aside>
   </div>
 
-  <!-- BYOK API Key modal (used when starting from Compare view / sidebar / HITL) -->
+  <!-- Personalized Guided Questionnaire Modal -->
+  <div id="onboard-modal" class="modal wizard-modal hidden" role="dialog" aria-modal="true" aria-labelledby="q-step-label">
+    <div class="modal-backdrop wizard-modal-backdrop" data-close-q tabindex="-1"></div>
+    <div class="modal-card wizard-modal-card" tabindex="-1">
+      <div class="wizard-modal-top">
+        <div class="wizard-progress">
+          <div class="wizard-progress-head">
+            <span id="q-step-label" class="wizard-step-label">Question 1 of 4</span>
+            <span class="wizard-brand-hint">Automated Customer Support</span>
+          </div>
+          <div class="wizard-progress-track">
+            <div id="q-progress-fill" class="wizard-progress-fill" style="width: 25%"></div>
+          </div>
+        </div>
+        <button type="button" class="ghost wizard-close-btn" data-close-q aria-label="Close">✕</button>
+      </div>
+
+      <!-- Question 1: Your Name -->
+      <div class="q-step" data-q-step="1">
+        <h2 class="wizard-question">First, what&apos;s your name?</h2>
+        <p class="wizard-sub">We&apos;ll personalize the setup and let the support agents address you by name.</p>
+        <input
+          id="q-name-input"
+          class="q-text-input"
+          type="text"
+          maxlength="80"
+          placeholder="Enter your name (e.g. Alex)"
+          aria-label="Your name"
+        />
+        <p id="q-name-error" class="err byok-error hidden" role="alert"></p>
+        <div class="wizard-actions">
+          <button type="button" class="ghost" data-close-q>Cancel</button>
+          <button type="button" id="q-step1-next" class="wizard-primary-btn">Continue →</button>
+        </div>
+      </div>
+
+      <!-- Question 2: API Key or Demo -->
+      <div class="q-step hidden" data-q-step="2">
+        <h2 id="q-step2-title" class="wizard-question">Hi there! Add your Gemini or Groq API key — or try the demo</h2>
+        <p class="wizard-sub">
+          To run the agents with your own message, kindly paste your Gemini or Groq API key below.
+        </p>
+        <p class="byok-privacy-note">
+          <strong>We will NOT store your API key</strong> in any database or server log. It stays only in this browser tab (<code>sessionStorage</code>) and is deleted when you close the tab.
+        </p>
+
+        <div class="q-key-box">
+          <select id="q-provider-select" aria-label="LLM provider">
+            <option value="groq">Groq (Llama 3.3)</option>
+            <option value="gemini">Gemini (Flash)</option>
+          </select>
+          <input
+            id="q-api-key-input"
+            type="password"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Paste your Groq (gsk_...) or Gemini (AIza...) API key"
+            aria-label="API key"
+          />
+        </div>
+        <p id="q-key-error" class="err byok-error hidden" role="alert"></p>
+
+        <div class="q-demo-divider">
+          <span>Don&apos;t have an API key right now? Watch the project run in Demo Mode:</span>
+          <div class="q-demo-row">
+            <button type="button" class="demo-ticket-chip" data-q-demo="angry_billing">▶ Demo: Angry billing</button>
+            <button type="button" class="demo-ticket-chip" data-q-demo="simple_faq">▶ Demo: Simple FAQ</button>
+            <button type="button" class="demo-ticket-chip" data-q-demo="technical_bug">▶ Demo: Technical bug</button>
+          </div>
+        </div>
+
+        <div class="wizard-actions">
+          <button type="button" class="ghost" data-q-back="1">← Back</button>
+          <button type="button" id="q-step2-next" class="wizard-primary-btn">Continue with API key →</button>
+        </div>
+      </div>
+
+      <!-- Question 3: Token Budget & Human Review (explained simply) -->
+      <div class="q-step hidden" data-q-step="3">
+        <h2 id="q-step3-title" class="wizard-question">How many tokens can the agents use?</h2>
+        <p class="wizard-sub">
+          Tokens control how much AI thinking and writing the agents can do on your request before delivering an answer.
+        </p>
+
+        <div class="wizard-field-group">
+          <label class="wizard-select-box q-full-select" id="adv-token-budget">
+            <span class="wizard-field-label">Select token budget</span>
+            <select id="token-budget-select">
+              <option value="4000">4,000 tokens — Quick reply (best for simple FAQs)</option>
+              <option value="8000" selected>8,000 tokens — Balanced (recommended for most tickets)</option>
+              <option value="15000">15,000 tokens — Deep work (detailed troubleshooting)</option>
+              <option value="25000">25,000 tokens — Heavy run (complex multi-step cases)</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="wizard-toggle-box q-review-box" id="adv-force-human">
+          <input type="checkbox" id="force-human-toggle" />
+          <span>
+            <strong>Let me review the AI&apos;s reply before it is finalized</strong>
+            <small>Optional: if checked, the agents will pause and show you a popup to approve or request changes first.</small>
+          </span>
+        </label>
+
+        <label class="wizard-toggle-box hidden" id="adv-deep-research">
+          <input type="checkbox" id="deep-research-toggle" />
+          <span><strong>Deep research</strong></span>
+        </label>
+
+        <div class="wizard-actions">
+          <button type="button" class="ghost" data-q-back="2">← Back</button>
+          <button type="button" id="q-step3-next" class="wizard-primary-btn">Next question →</button>
+        </div>
+      </div>
+
+      <!-- Question 4: Customer Message -->
+      <div class="q-step hidden" data-q-step="4">
+        <h2 id="q-step4-title" class="wizard-question">What message do you want to send as a customer?</h2>
+        <p class="wizard-sub">Our agents will triage your message, pick the right specialist, and respond accordingly.</p>
+
+        <div class="q-sample-row">
+          <span class="wizard-field-label">Quick sample messages:</span>
+          <div class="q-sample-chips">
+            <button type="button" class="demo-ticket-chip" data-q-fill="simple_faq">⚡ Refund policy FAQ</button>
+            <button type="button" class="demo-ticket-chip" data-q-fill="angry_billing">💳 Charged twice</button>
+            <button type="button" class="demo-ticket-chip" data-q-fill="technical_bug">🔌 Webhook 500 error</button>
+          </div>
+        </div>
+
+        <textarea
+          id="composer-input"
+          rows="4"
+          maxlength="5000"
+          placeholder="Type your customer message here — e.g. 'I was charged twice for order #48291, please refund me.'"
+        ></textarea>
+        <p id="q-msg-error" class="err byok-error hidden" role="alert"></p>
+
+        <div class="wizard-actions">
+          <button type="button" class="ghost" data-q-back="3">← Back</button>
+          <button type="button" id="q-step4-run" class="send-btn">Send &amp; Show Project →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BYOK API Key modal -->
   <div id="byok-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="byok-modal-title">
     <div class="modal-backdrop" data-close-byok tabindex="-1"></div>
     <div class="modal-card byok-modal-card" tabindex="-1">
       <header class="modal-header">
         <div>
           <h3 id="byok-modal-title">🔑 Enter your Gemini or Groq API key</h3>
-          <p class="muted">Required to run agents live.</p>
+          <p class="muted">Required to run custom tickets live.</p>
         </div>
         <button type="button" class="ghost" data-close-byok aria-label="Close">Close</button>
       </header>
       <div class="modal-body">
         <p class="byok-privacy-note">
-          <strong>We will NOT store your API key</strong> on our server, database, or logs. It is kept only in this browser tab (<code>sessionStorage</code>) and cleared when the tab closes.
+          <strong>We will NOT store your API key</strong> on our server, database, or logs. It is kept only in this browser tab (<code>sessionStorage</code>) and cleared automatically when you close the tab.
         </p>
         <div class="byok-modal-fields">
           <label>

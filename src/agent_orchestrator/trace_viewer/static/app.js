@@ -34,7 +34,12 @@ import {
   ensureUserApiKey,
   getUserLlmHeaders,
   closeByokModal,
+  hasUserApiKey,
 } from "./js/byok.js";
+import { fetchDemoRun, showDemoReplayBanner } from "./js/demo_replay.js";
+import { createIntakeQuestionnaire } from "./js/questionnaire.js";
+
+let intakeQuestionnaire = null;
 
 let pendingDemoTicket = null;
 
@@ -75,6 +80,38 @@ function applyWorkflowPickerVisibility() {
 let selectedRunId = null;
 let compareModeActive = false;
 let comparePanelsBuilt = false;
+let replayGeneration = 0;
+let activeReplayRun = null;
+let replaySkipRequested = false;
+let replaySkipResolver = null;
+
+function replayWait(ms, gen) {
+  if (replaySkipRequested || gen !== replayGeneration) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (replaySkipResolver === finish) replaySkipResolver = null;
+      resolve();
+    };
+    replaySkipResolver = finish;
+    setTimeout(finish, ms);
+  });
+}
+
+document.getElementById("demo-replay-skip-btn")?.addEventListener("click", () => {
+  replaySkipRequested = true;
+  if (typeof replaySkipResolver === "function") {
+    replaySkipResolver();
+  }
+});
+
+document.getElementById("demo-replay-dismiss-btn")?.addEventListener("click", () => {
+  showDemoReplayBanner(false);
+});
 
 const compareSlots = {
   left: { runId: null, pollTimer: null },
@@ -704,7 +741,6 @@ async function refreshRuns() {
     if (run.run_id === selectedRunId) li.classList.add("active");
 
     const title = (run.title || "Untitled task").trim();
-    const when = relativeTime(run.updated_at || run.created_at);
     const status = historyStatusLabel(run.status, run.error);
     const stamp = Date.parse(run.updated_at || run.created_at || "") || 0;
     const ageMs = stamp ? Date.now() - stamp : Infinity;
@@ -714,19 +750,30 @@ async function refreshRuns() {
         (ageMs > 90_000 ||
           /restarted|Interrupted/i.test(String(run.error || ""))));
 
-    const metaParts = [when];
-    if (!singleWorkflow && run.graph_label) metaParts.push(run.graph_label);
-    if (run.status === "COMPLETED" && run.path_label) metaParts.push(run.path_label);
-    if (run.status === "COMPLETED" && run.tokens_used) {
-      metaParts.push(`${formatTokenCount(run.tokens_used)} tok`);
-    }
-    if (run.demo_label) metaParts.unshift(run.demo_label);
-    const metaText = metaParts.filter(Boolean).join(" · ");
-
-    const statusHtml =
-      run.status === "COMPLETED"
-        ? ""
-        : `<span class="history-status ${status.cls}">${status.icon} ${esc(status.text)}</span>`;
+    const badgeLabel =
+      run.status === "COMPLETED" ? "Resolved" : status.text;
+    const badgeCls =
+      run.status === "COMPLETED" ? "ok" : status.cls;
+    const rawTag =
+      run.demo_label ||
+      (run.recommended_agent ? agentDisplayName(run.recommended_agent) : "") ||
+      (run.graph_label || "");
+    const tagMap = {
+      "simple faq": "FAQ",
+      "angry billing": "Billing",
+      "technical bug": "Tech",
+      "customer support": "Support",
+      "research report": "Research",
+      "fast": "FAQ",
+      "billing": "Billing",
+      "technical": "Tech",
+      "integration": "API",
+      "account": "Account",
+      "outage": "Outage",
+    };
+    const categoryTag =
+      tagMap[String(rawTag).trim().toLowerCase()] ||
+      String(rawTag).replace(/\s+agent$/i, "").trim();
 
     const btn = document.createElement("button");
     btn.type = "button";
@@ -735,7 +782,10 @@ async function refreshRuns() {
     btn.innerHTML = `
       <span class="history-main">
         <span class="history-title">${esc(title || "Untitled")}</span>
-        <span class="history-meta">${esc(metaText)}${statusHtml ? " · " : ""}${statusHtml}</span>
+        <span class="history-meta-row">
+          <span class="history-badge history-badge--${badgeCls}"><span class="history-dot"></span>${esc(badgeLabel)}</span>
+          ${categoryTag ? `<span class="history-tag">${esc(categoryTag)}</span>` : ""}
+        </span>
       </span>
       <span class="history-actions" aria-hidden="true">
         <span class="history-copy" title="Copy run id" role="button" tabindex="0">⧉</span>
@@ -1002,8 +1052,21 @@ function startCompareSlotPolling(slotId) {
   }, 2000);
 }
 
+function inferCompareDemoId(slotId, message) {
+  const low = String(message || "").toLowerCase();
+  if (low.includes("webhook") || low.includes("/v1/") || low.includes("500")) {
+    return "technical_bug";
+  }
+  if (low.includes("charged") || low.includes("order #") || low.includes("refund now")) {
+    return "angry_billing";
+  }
+  if (low.includes("refund policy") || low.includes("comparing options")) {
+    return "simple_faq";
+  }
+  return COMPARE_SLOT_PRESETS[slotId]?.demoId || "simple_faq";
+}
+
 async function runCompareSlot(slotId) {
-  if (!ensureUserApiKey({ preferModal: true })) return;
   const panel = document.querySelector(`[data-compare-slot="${slotId}"]`);
   if (!panel) return;
   const message = (panel.querySelector(".ticket-compare-input")?.value || "").trim();
@@ -1025,6 +1088,21 @@ async function runCompareSlot(slotId) {
   if (results) {
     results.classList.remove("ticket-compare-results--idle");
     results.innerHTML = `<p class="muted ticket-compare-results-placeholder">Agents working…</p>`;
+  }
+
+  if (!hasUserApiKey()) {
+    try {
+      await sleep(750);
+      const demoRun = await fetchDemoRun(inferCompareDemoId(slotId, message));
+      compareSlots[slotId].runId = demoRun.run_id;
+      updateCompareSlotResults(slotId, demoRun);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Run";
+      }
+    }
+    return;
   }
 
   try {
@@ -1086,6 +1164,10 @@ function renderDemoComparePanel() {
   /* Compare is interactive on the main page — no sidebar refresh needed. */
 }
 
+function enterWorkspace() {
+  document.querySelector(".chat-app")?.classList.remove("welcome-only");
+}
+
 function setCompareMode(active) {
   compareModeActive = active;
   const main = document.querySelector(".chat-main");
@@ -1095,6 +1177,8 @@ function setCompareMode(active) {
   view?.classList.toggle("hidden", !active);
 
   if (active) {
+    enterWorkspace();
+    document.getElementById("new-task-btn")?.classList.remove("hidden");
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -1156,9 +1240,180 @@ function syncDemoTicketChips() {
   compareBtn?.classList.toggle("hidden", hide);
 }
 
+async function replayDemoTicket(demoId) {
+  const gen = ++replayGeneration;
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  disconnectLiveStream();
+
+  const fullRun = await fetchDemoRun(demoId);
+  if (gen !== replayGeneration) return;
+
+  activeReplayRun = fullRun;
+  selectedRunId = fullRun.run_id;
+  replaySkipRequested = false;
+  replaySkipResolver = null;
+  const demoLabel = fullRun.state?.demo_label || demoId;
+  enterWorkspace();
+  setSidebarLandingHidden(false);
+  showEmptyState(false);
+  showDemoReplayBanner(true, {
+    demoLabel,
+    stepText: `Demo (${demoLabel}) · Reading customer message…`,
+    showSkip: true,
+  });
+
+  const title = fullRun.state?.topic || fullRun.state?.subject || "Interactive Demo";
+  document.getElementById("detail-title").textContent = title;
+  const kicker = document.getElementById("detail-kicker");
+  if (kicker) kicker.textContent = `Interactive demo · ${demoLabel}`;
+
+  const pill = document.getElementById("status-pill");
+  const allTrace = fullRun.trace || [];
+  const totalTokens = Number(fullRun.telemetry?.tokens_used || fullRun.state?.budget?.tokens_used || 0);
+  const maxTokens = Number(fullRun.telemetry?.max_tokens_total || fullRun.state?.budget?.max_tokens_total || 4000);
+
+  runPresentation.runId = fullRun.run_id;
+  runPresentation.revealing = true;
+  runPresentation.eventCutoff = -1;
+  setWorkspaceView("activity", { persist: false, status: "RUNNING" });
+
+  // Pause briefly on the customer's incoming message so viewers read it before agents start.
+  const initialRun = {
+    ...fullRun,
+    status: "RUNNING",
+    current_node: allTrace[0]?.node_name || "knowledge_lookup",
+    trace: [],
+    telemetry: {
+      ...fullRun.telemetry,
+      tokens_used: 0,
+      token_ratio: 0,
+      estimated_cost_usd: 0,
+    },
+    state: {
+      ...fullRun.state,
+      budget: { ...(fullRun.state?.budget || {}), tokens_used: 0 },
+    },
+  };
+  pill.textContent = STATUS_LABELS.RUNNING;
+  pill.className = "pill RUNNING";
+  renderUserPrompt(initialRun);
+  renderAgentFeed(initialRun);
+  renderRunPipelineRail(initialRun);
+  renderSources(initialRun);
+  renderCostTelemetry(initialRun);
+  updateRunHeaderSubtitle(initialRun);
+  showAgentSpotlight(allTrace[0]?.node_name || "knowledge_lookup", "Reading customer message…");
+  await replayWait(1250, gen);
+  if (gen !== replayGeneration) return;
+
+  for (let i = 0; i < allTrace.length; i += 1) {
+    if (gen !== replayGeneration) return;
+    if (replaySkipRequested) break;
+    const nodeName = allTrace[i].node_name;
+    const meta = AGENT_META[nodeName] || { label: nodeName, role: "" };
+    const stepRole = meta.role ? ` — ${meta.role}` : "";
+    showDemoReplayBanner(true, {
+      demoLabel,
+      stepText: `Demo (${demoLabel}) · Step ${i + 1} of ${allTrace.length}: ${meta.label}${stepRole}`,
+      showSkip: true,
+    });
+
+    const partialFrac = (i + 0.5) / Math.max(1, allTrace.length);
+    const stepTokens = Math.round(totalTokens * partialFrac);
+    const stepRun = {
+      ...fullRun,
+      status: "RUNNING",
+      current_node: nodeName,
+      trace: allTrace.slice(0, i + 1).map((ev, idx) =>
+        idx === i ? { ...ev, outcome: "running" } : ev
+      ),
+      telemetry: {
+        ...fullRun.telemetry,
+        tokens_used: stepTokens,
+        token_ratio: stepTokens / Math.max(1, maxTokens),
+        estimated_cost_usd: stepTokens * USD_PER_TOKEN_FALLBACK,
+      },
+      state: {
+        ...fullRun.state,
+        budget: { ...(fullRun.state?.budget || {}), tokens_used: stepTokens },
+      },
+    };
+    pill.textContent = STATUS_LABELS.RUNNING;
+    pill.className = "pill RUNNING";
+    runPresentation.eventCutoff = i;
+    runPresentation.forceRunningIdx = i;
+    renderUserPrompt(stepRun);
+    renderAgentFeed(stepRun);
+    renderRunPipelineRail(stepRun);
+    renderSources(stepRun);
+    renderCostTelemetry(stepRun);
+    updateRunHeaderSubtitle(stepRun);
+    showAgentSpotlight(nodeName, `Working on step ${i + 1}/${allTrace.length}…`);
+    maybeScrollActivityToBottom(stepRun, { force: true });
+
+    await replayWait(1650, gen);
+    if (gen !== replayGeneration) return;
+    if (replaySkipRequested) break;
+
+    runPresentation.forceRunningIdx = -1;
+    const doneFrac = (i + 1) / Math.max(1, allTrace.length);
+    const doneTokens = Math.round(totalTokens * doneFrac);
+    const doneStepRun = {
+      ...stepRun,
+      trace: allTrace.slice(0, i + 1),
+      telemetry: {
+        ...fullRun.telemetry,
+        tokens_used: doneTokens,
+        token_ratio: doneTokens / Math.max(1, maxTokens),
+        estimated_cost_usd: doneTokens * USD_PER_TOKEN_FALLBACK,
+      },
+      state: {
+        ...fullRun.state,
+        budget: { ...(fullRun.state?.budget || {}), tokens_used: doneTokens },
+      },
+    };
+    renderAgentFeed(doneStepRun);
+    renderRunPipelineRail(doneStepRun);
+    renderSources(doneStepRun);
+    renderCostTelemetry(doneStepRun);
+    await replayWait(850, gen);
+    if (replaySkipRequested) break;
+  }
+
+  if (gen !== replayGeneration) return;
+  hideAgentSpotlight();
+  runPresentation.revealing = false;
+  runPresentation.eventCutoff = Infinity;
+  runPresentation.forceRunningIdx = -1;
+  replaySkipRequested = false;
+  replaySkipResolver = null;
+  showDemoReplayBanner(false);
+
+  pill.textContent = STATUS_LABELS.COMPLETED;
+  pill.className = "pill COMPLETED";
+  renderUserPrompt(fullRun);
+  renderAgentFeed(fullRun);
+  renderReport(fullRun);
+  renderTrace(fullRun);
+  renderRunPipelineRail(fullRun);
+  renderSources(fullRun);
+  renderCostTelemetry(fullRun);
+  updateRunHeaderSubtitle(fullRun);
+  setWorkspaceView("activity", { persist: false, status: "COMPLETED" });
+  await refreshRuns();
+}
+
 async function runDemoTicket(demoId) {
   const ticket = DEMO_TICKETS[demoId];
   if (!ticket) return;
+
+  if (!hasUserApiKey()) {
+    await replayDemoTicket(demoId);
+    return;
+  }
 
   if (selectedRunId) {
     document.getElementById("new-task-btn")?.click();
@@ -1166,7 +1421,6 @@ async function runDemoTicket(demoId) {
   }
 
   selectWorkflow("support_resolution");
-  if (!ensureUserApiKey()) return;
 
   const input = document.getElementById("composer-input");
   if (input) {
@@ -1479,9 +1733,9 @@ function renderSpecialistRoster(run) {
       <span class="roster-chip-icon" aria-hidden="true">${esc(meta.icon || "•")}</span>
       <span class="roster-chip-copy">
         <span class="roster-chip-name">${esc(meta.label)}</span>
-        <span class="roster-chip-meta">${esc(meta.role || "")}</span>
+        ${status === "chosen" ? `<span class="roster-chip-meta">${esc(meta.role || "")}</span>` : ""}
       </span>
-      <span class="roster-chip-badge">${esc(statusLabel)}</span>
+      ${status === "skipped" ? "" : `<span class="roster-chip-badge">${esc(statusLabel)}</span>`}
     `;
     list.appendChild(li);
   });
@@ -1534,23 +1788,14 @@ function telemetryFromRun(run) {
   };
 }
 
-function costSummaryLine(tel, run) {
+function costSummaryLine(tel, _run) {
   const used = formatTokenCount(tel.tokens_used);
   const max = formatTokenCount(tel.max_tokens_total);
   const cost = formatCostUsd(tel.estimated_cost_usd);
   const lat = formatLatencyShort(tel.latency_ms);
-  let line = `${used} / ${max} · ~${cost} · ${lat}`;
-  if (run?.graph_name === "support_resolution" && supportRoutingReady(run)) {
-    const routing = supportRoutingFromState(run.state || {});
-    const costHint =
-      routing.plan_recommendation === "fast_path"
-        ? " · fast path (~1×)"
-        : routing.escalate
-          ? " · human path"
-          : " · deep path (~5× vs fast)";
-    line += costHint;
-  }
-  return line;
+  return tel.latency_ms > 0
+    ? `${used} / ${max} · ~${cost} · ${lat}`
+    : `${used} / ${max} · ~${cost}`;
 }
 
 function tokenUsageTooltip(tel) {
@@ -2364,21 +2609,103 @@ function thoughtToggleHtml(nodeName, ev, state, prefKey, run) {
     </details>`;
 }
 
+function summarizeFinishedAgent(nodeName, ev, state, meta) {
+  const out = ev?.output_snapshot || {};
+  switch (nodeName) {
+    case "knowledge_lookup": {
+      const hits = out.knowledge_hits || state.knowledge_hits || [];
+      const standing = out.knowledge_standing || state.knowledge_standing || [];
+      const n = Number(out.knowledge_doc_count ?? state.knowledge_doc_count ?? 0);
+      if (hits.length) {
+        return `Matched ${hits.length} policy/help doc${hits.length === 1 ? "" : "s"} for downstream agents.`;
+      }
+      if (standing.length) {
+        return `Applied ${standing.length} standing policy/tone guide${standing.length === 1 ? "" : "s"}.`;
+      }
+      return n > 0
+        ? `Checked ${n} doc${n === 1 ? "" : "s"} — no specific match; using baseline guidelines.`
+        : "Checked knowledge base — using standard support guidelines.";
+    }
+    case "frontline": {
+      const f = out.frontline_output || state.frontline_output || {};
+      const rawIntent = String(f.intent || state.intent || "").trim();
+      const intentMap = { faq: "FAQ", api: "API" };
+      const intent = rawIntent
+        ? intentMap[rawIntent.toLowerCase()] ||
+          `${rawIntent[0].toUpperCase()}${rawIntent.slice(1).replace(/_/g, " ")}`
+        : "";
+      const rawUrgency = String(f.urgency || state.urgency || "").trim();
+      const urgency = rawUrgency
+        ? `${rawUrgency[0].toUpperCase()}${rawUrgency.slice(1)} urgency`
+        : "";
+      const summary = String(f.summary || state.summary || "").trim();
+      const head = [intent ? `Classified as ${intent}` : "Triaged ticket", urgency]
+        .filter(Boolean)
+        .join(" · ");
+      if (!summary) return `${head}.`;
+      const clip = summary.length > 90 ? `${summary.slice(0, 87)}…` : summary;
+      return `${head} — ${clip}`;
+    }
+    case "sentiment": {
+      const s = out.sentiment_output || state.sentiment_output || {};
+      const tone = String(s.sentiment_label || "").trim();
+      const agent = s.recommended_agent || state.recommended_agent || "";
+      const path = s.plan_recommendation || state.plan_recommendation || "";
+      const label = String(agent).replace(/_agent$/, "").replace(/_/g, " ") || "specialist";
+      const pathText =
+        path === "fast_path"
+          ? "Fast path"
+          : path === "agentic_path"
+            ? "Deep path"
+            : String(path).replace(/_/g, " ");
+      const tonePrefix = tone ? `${tone[0].toUpperCase()}${tone.slice(1)} tone · ` : "";
+      return `${tonePrefix}Routed to ${label}${pathText ? ` (${pathText})` : ""}.`;
+    }
+    case "faq_agent":
+    case "fast_agent":
+    case "billing_agent":
+    case "technical_agent":
+    case "account_agent":
+    case "outage_agent":
+    case "integration_agent": {
+      const sp = out.specialist_output || state.specialist_output || {};
+      const action = String(sp.suggested_action || state.suggested_action || "")
+        .trim()
+        .replace(/_/g, " ");
+      return action
+        ? `Drafted ${meta.label.toLowerCase()} reply · action: ${action}.`
+        : `Drafted tailored ${meta.label.toLowerCase()} reply.`;
+    }
+    case "critic":
+    case "quality_critic": {
+      const c = out.critic_output || out.quality_output || state.critic_output || state.quality_output || {};
+      const score = c.score ?? out.score ?? state.score ?? state.quality_score;
+      const approved = c.approved ?? out.approved ?? state.approved;
+      const verdict = approved === false ? "Flagged draft for revision" : "Approved draft reply";
+      return score != null ? `${verdict} · Quality ${score}/10.` : `${verdict}.`;
+    }
+    case "deliver":
+      return "Final customer reply delivered.";
+    case "planner":
+      return "Execution plan ready.";
+    case "web_search": {
+      const count = (out.search_results || state.search_results || []).length;
+      return count ? `Gathered ${count} web source${count === 1 ? "" : "s"}.` : "Web search finished.";
+    }
+    case "writer":
+      return "Drafted report ready for quality review.";
+    case "source_guard":
+      return "Verified citations against gathered sources.";
+    default:
+      return `${meta.label} finished.`;
+  }
+}
+
 function agentLeadText(nodeName, ev, state, run) {
   const meta = AGENT_META[nodeName] || { label: nodeName };
   const running = ev.outcome === "running";
-  if (isRunSettled(run) && !running) {
-    if (nodeName === "sentiment") {
-      const agent = state.recommended_agent || state.sentiment_output?.recommended_agent || "";
-      const path = state.plan_recommendation || state.sentiment_output?.plan_recommendation || "";
-      const label = String(agent).replace(/_agent$/, "").replace(/_/g, " ") || "specialist";
-      return path
-        ? `Routed to ${label} · ${String(path).replace(/_/g, " ")}`
-        : `Routed to ${label}`;
-    }
-    if (nodeName === "deliver") return "Final answer delivered.";
-    if (nodeName === "planner") return "Plan ready.";
-    return `${meta.label} finished.`;
+  if (!running && ev.outcome !== "error" && ev.outcome !== "paused") {
+    return summarizeFinishedAgent(nodeName, ev, state, meta);
   }
   if (nodeName === "planner") {
     return running
@@ -2608,7 +2935,7 @@ function statusLabelForOutcome(ev) {
   if (ev.outcome === "running") {
     return attemptNum > 1 ? `Working… (${attemptNum})` : "Working…";
   }
-  return "Done";
+  return "✓";
 }
 
 function midResultHtml(contrib, nodeName, run, ev) {
@@ -2669,31 +2996,45 @@ function userBubbleHtml(run) {
   const state = run.state || {};
   const isSupport = run.graph_name === "support_resolution";
   let text = state.topic || "";
+  let subjectLine = "";
   if (isSupport) {
     const message = String(state.message || "").trim();
     const subject = String(state.subject || "").trim();
     if (message) {
       const norm = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
-      text =
-        subject && norm(subject) !== norm(message) && !norm(message).startsWith(norm(subject))
-          ? `${subject}\n\n${message}`
-          : message;
+      if (subject && norm(subject) !== norm(message) && !norm(message).startsWith(norm(subject))) {
+        subjectLine = subject;
+      }
+      text = message;
     } else {
       text = subject;
     }
   }
   if (!text) return "";
+  const customerName = String(state.customer_name || "").trim();
+  const customerPlan = String(state.customer_plan || "").trim();
+  const whoLabel = customerName
+    ? customerPlan
+      ? `${customerName} · ${customerPlan}`
+      : customerName
+    : isSupport
+      ? "Customer ticket"
+      : "Task prompt";
   return `
-    <div class="user-bubble">
-      <div class="user-bubble-inner">${mdToHtml(esc(text))}</div>
+    <div class="user-prompt-card">
+      <div class="user-prompt-head">
+        <span class="user-prompt-kicker">${isSupport ? "Customer message" : "Prompt"}</span>
+        <span class="user-prompt-who">${esc(whoLabel)}</span>
+      </div>
+      ${subjectLine ? `<div class="user-prompt-subject">${esc(subjectLine)}</div>` : ""}
+      <div class="user-prompt-body">${mdToHtml(esc(text))}</div>
     </div>`;
 }
 
 function renderUserPrompt(run) {
   const el = document.getElementById("user-prompt");
   if (!el) return;
-  // Title bar already shows topic/subject — skip the extra bubble during an open run.
-  if (selectedRunId) {
+  if (!run) {
     el.innerHTML = "";
     return;
   }
@@ -3232,7 +3573,7 @@ function scrollToAgentCard(nodeName) {
 
 function pipelineStepStatusLabel(status, step) {
   if (status === "running") return "Working";
-  if (status === "done") return "Done";
+  if (status === "done") return "✓";
   if (status === "error") return "Failed";
   if (status === "paused") return "Review";
   if (step?.optional) return "If needed";
@@ -3446,6 +3787,11 @@ function renderSources(run) {
   const sources = collectRunSources(run);
   list.innerHTML = "";
   if (countEl) countEl.textContent = `(${sources.length})`;
+  if (fold) {
+    const hideEmptySupportResources =
+      run?.graph_name === "support_resolution" && sources.length === 0;
+    fold.classList.toggle("hidden", hideEmptySupportResources);
+  }
 
   // Keep Resources collapsed by default so Agents stay fully visible.
   // User can expand the toggle when they want sources.
@@ -3538,9 +3884,9 @@ function hideLiveLog() {
 function defaultWorkspaceView(status) {
   if (status === "FAILED") return "report";
   if (status === "PAUSED") return "activity";
-  if (status === "COMPLETED") return "report";
+  if (status === "COMPLETED") return "activity";
   if (["RUNNING", "RETRYING", "PENDING"].includes(status)) return "activity";
-  return "report";
+  return "activity";
 }
 
 function setWorkspaceView(view, { persist = true, status = null } = {}) {
@@ -3610,11 +3956,21 @@ document.getElementById("view-switcher")?.addEventListener("click", (e) => {
   const btn = e.target.closest(".view-tab");
   if (!btn || !btn.dataset.view) return;
   setWorkspaceView(btn.dataset.view);
+  if (activeReplayRun && selectedRunId === activeReplayRun.run_id) {
+    renderAgentFeed(activeReplayRun);
+    renderReport(activeReplayRun);
+    applyRunLayout(activeReplayRun);
+    return;
+  }
   if (selectedRunId) selectRun(selectedRunId);
 });
 
 async function selectRun(runId) {
   if (compareModeActive) return;
+  enterWorkspace();
+  replayGeneration += 1;
+  activeReplayRun = null;
+  showDemoReplayBanner(false);
   if (selectedRunId && selectedRunId !== runId) {
     resetRunPresentation(runId);
   }
@@ -3739,12 +4095,13 @@ document.getElementById("start-form").addEventListener("submit", async (e) => {
   }
 });
 
-// Composer behaves like a chat box: Enter sends, Shift+Enter is a newline.
 const composerInput = document.getElementById("composer-input");
 composerInput?.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    document.getElementById("start-form").requestSubmit();
+    const runBtn = document.getElementById("q-step4-run");
+    if (runBtn) runBtn.click();
+    else document.getElementById("start-form").requestSubmit();
   }
 });
 composerInput?.addEventListener("input", () => {
@@ -3754,6 +4111,7 @@ composerInput?.addEventListener("input", () => {
 
 function showEmptyState(show) {
   if (compareModeActive) return;
+  document.getElementById("new-task-btn")?.classList.toggle("hidden", show);
   document.getElementById("empty-state")?.classList.toggle("hidden", !show);
   // Legacy research plan board — real plan/routing lives in the chat feed + right rail.
   document.getElementById("plan-board")?.classList.add("hidden");
@@ -3764,6 +4122,9 @@ function showEmptyState(show) {
   // Keep technical details out of the chat surface.
   document.getElementById("tech-panel")?.classList.add("hidden");
   if (show) {
+    replayGeneration += 1;
+    activeReplayRun = null;
+    showDemoReplayBanner(false);
     hideSourcesPanel();
     hideLiveLog();
     hideCostTelemetry();
@@ -3845,14 +4206,12 @@ function selectWorkflow(workflowId) {
   const detailTitle = document.getElementById("detail-title");
   const kicker = document.getElementById("detail-kicker");
   if (isSupport) {
-    if (desc) {
+    if (desc && !document.getElementById("welcome-start-btn")) {
       desc.textContent =
-        UI_VISIBLE_WORKFLOWS.length === 1
-          ? "Try a demo or paste your own message — agents triage, route, and draft a reply."
-          : "Describe the customer issue — agents will draft a policy-aware reply.";
+        "Enter a ticket below to inspect live triage, cost-aware specialist routing, and token budgets.";
     }
-    if (detailTitle) detailTitle.textContent = "Customer support";
-    if (kicker) kicker.textContent = "New ticket";
+    if (detailTitle) detailTitle.textContent = "Support router";
+    if (kicker) kicker.textContent = "Simulation";
   } else {
     if (desc) desc.textContent = "Ask anything for a detailed report at one place.";
     if (detailTitle) detailTitle.textContent = "Research report";
@@ -3911,6 +4270,9 @@ document.getElementById("resources-fold")?.addEventListener("toggle", (e) => {
 });
 
 document.getElementById("new-task-btn")?.addEventListener("click", () => {
+  replayGeneration += 1;
+  activeReplayRun = null;
+  showDemoReplayBanner(false);
   compareModeActive = false;
   document.querySelector(".chat-main")?.classList.remove("compare-mode");
   document.getElementById("ticket-compare-view")?.classList.add("hidden");
@@ -3927,6 +4289,7 @@ document.getElementById("new-task-btn")?.addEventListener("click", () => {
   const pill = document.getElementById("status-pill");
   pill.textContent = "—";
   pill.className = "pill";
+  document.querySelector(".chat-app")?.classList.add("welcome-only");
   showEmptyState(true);
   refreshRuns().catch(() => {});
 });
@@ -3938,7 +4301,9 @@ function syncPipelineForm() {
   document.getElementById("pipeline-desc").textContent = meta?.description || "";
   const support = document.getElementById("support-fields");
   const isSupport = id === "support_resolution";
-  support.classList.toggle("hidden", !isSupport);
+  if (support && !document.getElementById("onboard-modal")) {
+    support.classList.toggle("hidden", !isSupport);
+  }
   document.getElementById("report-type-wrap")?.classList.toggle("hidden", isSupport);
   if (composerInput) {
     composerInput.placeholder = isSupport
@@ -4317,8 +4682,23 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeHitlModal();
     closeByokModal();
+    intakeQuestionnaire?.close();
   }
 });
+
+document.getElementById("welcome-skip-btn")?.addEventListener("click", () => {
+  enterWorkspace();
+});
+
+intakeQuestionnaire = createIntakeQuestionnaire({
+  onRunLive: () => {
+    void startSupportRunFromComposer();
+  },
+  onRunDemoReplay: (demoId) => {
+    void replayDemoTicket(demoId);
+  },
+});
+intakeQuestionnaire.bind();
 
 bindByokUi();
 

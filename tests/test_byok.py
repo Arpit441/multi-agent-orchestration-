@@ -65,7 +65,7 @@ def test_start_run_requires_user_api_key_and_never_persists_it(monkeypatch, tmp_
         page = client.get("/")
         assert page.status_code == 200
         assert "We will NOT store your API key" in page.text
-        assert 'id="byok-api-key"' in page.text
+        assert 'id="byok-modal-key"' in page.text
 
         # Missing header -> rejected with 400
         missing = client.post(
